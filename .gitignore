@@ -1,0 +1,6 @@
+build/
+dist/
+third_party/FBInk/
+.DS_Store
+__pycache__/
+*.pyc

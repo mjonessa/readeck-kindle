@@ -1,0 +1,29 @@
+name: build
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  kindle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host tests
+        run: |
+          pip install pillow
+          make test
+          make ui-test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: build/shots/*.png
+      - name: Fetch koxtoolchain (kindlehf, FW 5.16.3+)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R koreader/koxtoolchain -p 'kindlehf.tar.gz' -D /tmp
+          mkdir -p ~/x-tools && tar -xzf /tmp/kindlehf.tar.gz -C ~/x-tools
+          echo "$HOME/x-tools/arm-kindlehf-linux-gnueabihf/bin" >> "$GITHUB_PATH"
+      - name: Build + package
+        run: make dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: readeck-kindle
+          path: dist/readeck-kindle.zip

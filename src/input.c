@@ -1,0 +1,260 @@
+#include "input.h"
+
+#include <fbink.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#define MAX_DEV 8
+#define HOLD_MS 600
+#define SLOP 40
+
+/* Oasis page keys (both orientations), plus generic PgUp/PgDn */
+#define KEY_PG_BACK_A 104
+#define KEY_PG_FWD_A 109
+#define KEY_PG_BACK_B 193
+#define KEY_PG_FWD_B 191
+
+static struct pollfd pfd[MAX_DEV + 2];
+static int           ndev;
+static int           touch_fd = -1;
+static int           max_x, max_y;
+static bool          swap_xy, mirror_x, mirror_y;
+static int           nat_w = 1264, nat_h = 1680, rot;
+static bool          keys_swapped;
+static FILE*         power;
+static int           extra_fd = -1;
+static FILE*         script;
+
+/* touch state */
+static bool down, held, moved;
+static int  rx, ry, x0, y0, lx, ly;
+static long t_down;
+
+static long now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+bool input_scripted(void) { return script != NULL; }
+
+int input_open(void)
+{
+	const char* sp = getenv("RK_SCRIPT");
+	if (sp) {
+		script = fopen(sp, "r");
+		return script ? 0 : -1;
+	}
+	size_t            n   = 0;
+	FBInkInputDevice* dev = fbink_input_scan(INPUT_TOUCHSCREEN | INPUT_PAGINATION_BUTTONS | INPUT_KEY, 0, 0, &n);
+	ndev                  = 0;
+	for (size_t i = 0; dev && i < n; i++) {
+		if (!dev[i].matched || dev[i].fd < 0 || ndev >= MAX_DEV) {
+			if (dev[i].fd >= 0) close(dev[i].fd);
+			continue;
+		}
+		ioctl(dev[i].fd, EVIOCGRAB, 1); /* the paused stock UI shouldn't see our taps */
+		if (dev[i].type & INPUT_TOUCHSCREEN) {
+			struct input_absinfo a;
+			if (!ioctl(dev[i].fd, EVIOCGABS(ABS_MT_POSITION_X), &a) && a.maximum > 0) max_x = a.maximum;
+			else if (!ioctl(dev[i].fd, EVIOCGABS(ABS_X), &a)) max_x = a.maximum;
+			if (!ioctl(dev[i].fd, EVIOCGABS(ABS_MT_POSITION_Y), &a) && a.maximum > 0) max_y = a.maximum;
+			else if (!ioctl(dev[i].fd, EVIOCGABS(ABS_Y), &a)) max_y = a.maximum;
+			touch_fd = dev[i].fd;
+		}
+		pfd[ndev].fd     = dev[i].fd;
+		pfd[ndev].events = POLLIN;
+		ndev++;
+	}
+	free(dev);
+	FBInkState st;
+	FBInkConfig c;
+	memset(&c, 0, sizeof(c));
+	fbink_get_state(&c, &st);
+	swap_xy  = st.touch_swap_axes;
+	mirror_x = st.touch_mirror_x;
+	mirror_y = st.touch_mirror_y;
+	power    = popen("lipc-wait-event -m com.lab126.powerd goingToScreenSaver,outOfScreenSaver 2>/dev/null", "r");
+	return 0;
+}
+
+void input_close(void)
+{
+	for (int i = 0; i < ndev; i++) {
+		ioctl(pfd[i].fd, EVIOCGRAB, 0);
+		close(pfd[i].fd);
+	}
+	ndev = 0;
+	if (power) { pclose(power); power = NULL; }
+	if (script) { fclose(script); script = NULL; }
+}
+
+void input_set_geometry(int native_w, int native_h, int rotation, bool swap_keys)
+{
+	nat_w        = native_w;
+	nat_h        = native_h;
+	rot          = rotation;
+	keys_swapped = swap_keys;
+}
+
+void input_watch_fd(int fd) { extra_fd = fd; }
+
+/* raw touch -> native portrait pixels -> logical (rotated) coordinates */
+static void map(int ax, int ay, int* ox, int* oy)
+{
+	if (swap_xy) { int t = ax; ax = ay; ay = t; }
+	int mx = swap_xy ? max_y : max_x, my = swap_xy ? max_x : max_y;
+	if (mx > 0 && mx + 1 != nat_w) ax = (int) ((long) ax * nat_w / (mx + 1));
+	if (my > 0 && my + 1 != nat_h) ay = (int) ((long) ay * nat_h / (my + 1));
+	if (mirror_x) ax = nat_w - 1 - ax;
+	if (mirror_y) ay = nat_h - 1 - ay;
+	if (rot) { /* landscape, rotated a quarter clockwise */
+		*ox = ay;
+		*oy = nat_w - 1 - ax;
+	} else {
+		*ox = ax;
+		*oy = ay;
+	}
+}
+
+static in_event script_event(void)
+{
+	in_event ev;
+	memset(&ev, 0, sizeof(ev));
+	char line[256];
+	for (;;) {
+		if (!fgets(line, sizeof(line), script)) { ev.kind = IN_QUIT; return ev; }
+		char cmd[32] = "", a[64] = "";
+		int  p1 = 0, p2 = 0, p3 = 0, p4 = 0;
+		if (line[0] == '#' || sscanf(line, "%31s", cmd) != 1) continue;
+		if (!strcmp(cmd, "tap") && sscanf(line, "%*s %d %d", &p1, &p2) == 2) { ev.kind = IN_TAP; ev.x = p1; ev.y = p2; }
+		else if (!strcmp(cmd, "hold") && sscanf(line, "%*s %d %d", &p1, &p2) == 2) { ev.kind = IN_HOLD; ev.x = p1; ev.y = p2; }
+		else if (!strcmp(cmd, "drag") && sscanf(line, "%*s %d %d", &p1, &p2) == 2) { ev.kind = IN_DRAG; ev.x = p1; ev.y = p2; }
+		else if (!strcmp(cmd, "release") && sscanf(line, "%*s %d %d", &p1, &p2) == 2) { ev.kind = IN_HOLD_END; ev.x = p1; ev.y = p2; }
+		else if (!strcmp(cmd, "edge") && sscanf(line, "%*s %d", &p1) == 1) { ev.kind = IN_EDGE; ev.dy = p1; }
+		else if (!strcmp(cmd, "swipe") && sscanf(line, "%*s %63s %d %d", a, &p3, &p4) >= 1) {
+			ev.kind = IN_SWIPE;
+			ev.x    = p3 ? p3 : 600;
+			ev.y    = p4 ? p4 : 800;
+			ev.dx   = a[0] == 'l' ? -400 : a[0] == 'r' ? 400 : 0;
+			ev.dy   = a[0] == 'u' ? -400 : a[0] == 'd' ? 400 : 0;
+		} else if (!strcmp(cmd, "key") && sscanf(line, "%*s %63s", a) == 1) ev.kind = !strcmp(a, "fwd") ? IN_KEY_FWD : IN_KEY_BACK;
+		else if (!strcmp(cmd, "sleep")) ev.kind = IN_SLEEP;
+		else if (!strcmp(cmd, "wake")) ev.kind = IN_WAKE;
+		else if (!strcmp(cmd, "tick")) ev.kind = IN_TICK;
+		else if (!strcmp(cmd, "wait") && sscanf(line, "%*s %d", &p1) == 1) { usleep((useconds_t) p1 * 1000000u); ev.kind = IN_TICK; }
+		else if (!strcmp(cmd, "shot") && sscanf(line, "%*s %63s", ev.name) == 1) ev.kind = IN_SHOT;
+		else if (!strcmp(cmd, "quit")) ev.kind = IN_QUIT;
+		else continue;
+		(void) p3;
+		return ev;
+	}
+}
+
+in_event input_wait(int timeout_ms)
+{
+	in_event ev;
+	memset(&ev, 0, sizeof(ev));
+	if (script) {
+		if (extra_fd >= 0) { /* let pending fds be served between script steps */
+			struct pollfd q = { extra_fd, POLLIN, 0 };
+			if (poll(&q, 1, 0) > 0) { ev.kind = IN_FD; ev.fd = extra_fd; return ev; }
+		}
+		return script_event();
+	}
+	long deadline = timeout_ms >= 0 ? now_ms() + timeout_ms : -1;
+	for (;;) {
+		int n = ndev;
+		if (power) { pfd[n].fd = fileno(power); pfd[n].events = POLLIN; n++; }
+		if (extra_fd >= 0) { pfd[n].fd = extra_fd; pfd[n].events = POLLIN; n++; }
+		int wait = -1;
+		if (down && !held) wait = (int) (t_down + HOLD_MS - now_ms());
+		if (deadline >= 0) {
+			int left = (int) (deadline - now_ms());
+			if (wait < 0 || left < wait) wait = left;
+		}
+		if (wait < 0 && (deadline >= 0 || (down && !held))) wait = 0;
+		int r = poll(pfd, (nfds_t) n, wait);
+		if (r < 0) {
+			if (errno == EINTR) { ev.kind = IN_TICK; return ev; }
+			ev.kind = IN_QUIT;
+			return ev;
+		}
+		if (r == 0) {
+			if (down && !held && !moved && now_ms() - t_down >= HOLD_MS) {
+				held    = true;
+				ev.kind = IN_HOLD;
+				map(rx, ry, &ev.x, &ev.y);
+				return ev;
+			}
+			if (deadline >= 0 && now_ms() >= deadline) { ev.kind = IN_TICK; return ev; }
+			continue;
+		}
+		for (int i = 0; i < n; i++) {
+			if (!(pfd[i].revents & POLLIN)) continue;
+			if (power && pfd[i].fd == fileno(power)) {
+				char line[256];
+				if (!fgets(line, sizeof(line), power)) { pclose(power); power = NULL; continue; }
+				ev.kind = strstr(line, "goingToScreenSaver") ? IN_SLEEP : IN_WAKE;
+				return ev;
+			}
+			if (pfd[i].fd == extra_fd) { ev.kind = IN_FD; ev.fd = extra_fd; return ev; }
+			struct input_event ie[64];
+			ssize_t            got = read(pfd[i].fd, ie, sizeof(ie));
+			for (ssize_t k = 0; k < got / (ssize_t) sizeof(ie[0]); k++) {
+				struct input_event* e = &ie[k];
+				if (e->type == EV_KEY && e->value == 1 && pfd[i].fd != touch_fd) {
+					bool fwd  = e->code == KEY_PG_FWD_A || e->code == KEY_PG_FWD_B || e->code == KEY_PAGEDOWN;
+					bool back = e->code == KEY_PG_BACK_A || e->code == KEY_PG_BACK_B || e->code == KEY_PAGEUP;
+					if (keys_swapped) { bool t = fwd; fwd = back; back = t; }
+					if (fwd) ev.kind = IN_KEY_FWD;
+					else if (back) ev.kind = IN_KEY_BACK;
+				} else if (e->type == EV_ABS) {
+					if (e->code == ABS_MT_POSITION_X || e->code == ABS_X) rx = e->value;
+					else if (e->code == ABS_MT_POSITION_Y || e->code == ABS_Y) ry = e->value;
+					else if (e->code == ABS_MT_TRACKING_ID) {
+						if (e->value >= 0 && !down) { down = true; held = moved = false; t_down = now_ms(); x0 = -1; }
+						else if (e->value < 0 && down) { down = false; ev.kind = IN_TAP; }
+					}
+				} else if (e->type == EV_KEY && e->code == BTN_TOUCH) {
+					if (e->value && !down) { down = true; held = moved = false; t_down = now_ms(); x0 = -1; }
+					else if (!e->value && down) { down = false; ev.kind = IN_TAP; }
+				} else if (e->type == EV_SYN && e->code == SYN_REPORT && down) {
+					int mx, my;
+					map(rx, ry, &mx, &my);
+					if (x0 < 0) { x0 = mx; y0 = my; lx = mx; ly = my; }
+					if (abs(mx - x0) > SLOP || abs(my - y0) > SLOP) moved = true;
+					if (held && (abs(mx - lx) > 8 || abs(my - ly) > 8)) {
+						lx = mx; ly = my;
+						ev.kind = IN_DRAG; ev.x = mx; ev.y = my;
+						return ev;
+					}
+					lx = mx; ly = my;
+				}
+			}
+			if (ev.kind == IN_TAP) {
+				if (x0 < 0) { map(rx, ry, &x0, &y0); lx = x0; ly = y0; }
+				int ex = lx, ey = ly;
+				int dx = ex - x0, dy = ey - y0;
+				if (held) { ev.kind = IN_HOLD_END; ev.x = ex; ev.y = ey; return ev; }
+				if (x0 < 80 && abs(dy) > 120 && abs(dy) > 2 * abs(dx)) { ev.kind = IN_EDGE; ev.dy = dy; ev.x = x0; ev.y = y0; return ev; }
+				if (moved && (abs(dx) > 120 || abs(dy) > 120)) { ev.kind = IN_SWIPE; ev.dx = dx; ev.dy = dy; ev.x = x0; ev.y = y0; return ev; }
+				ev.x = x0;
+				ev.y = y0;
+				return ev;
+			}
+			if (ev.kind != IN_NONE) return ev;
+		}
+	}
+}

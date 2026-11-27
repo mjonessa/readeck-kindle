@@ -1,0 +1,58 @@
+#!/bin/sh
+# Launch Readeck full-screen: pause the stock UI, run, then hand the screen back.
+#
+# framework_mode (config.ini):
+#   pause (default) - SIGSTOP the Java framework (cvm) while we run. Fast to return.
+#   stop            - stop lab126_gui entirely and restart it on exit. Slower, most robust.
+#   none            - leave it alone (debugging only: the stock UI will fight over the screen).
+
+BASE="$(cd "$(dirname "$0")/.." && pwd)"
+LOG=/tmp/readeck-kindle.log
+TMPD=/tmp/readeck-kindle
+PIDF=$TMPD/readeck.pid
+mkdir -p "$TMPD"
+setting() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$BASE/config.ini" 2>/dev/null | tr -d '\r' | tail -n 1; }
+MODE="${FRAMEWORK_MODE:-$(setting framework_mode)}"
+[ -z "$MODE" ] && MODE=pause
+
+run() {
+	if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then exit 0; fi
+	echo $$ >"$PIDF"
+	echo "--- $(date) mode=$MODE" >"$LOG"
+	sleep 1 # let KUAL close its menu
+	lipc-set-prop com.lab126.pillow disableEnablePillow disable 2>/dev/null
+	case "$MODE" in
+		pause) killall -STOP cvm 2>/dev/null ;;
+		stop) stop lab126_gui >/dev/null 2>&1; sleep 2 ;;
+	esac
+
+	"$BASE/bin/readeck" "$BASE" >>"$LOG" 2>&1
+	echo "exit code $?" >>"$LOG"
+
+	case "$MODE" in
+		pause) killall -CONT cvm 2>/dev/null ;;
+		stop) start lab126_gui >/dev/null 2>&1 ;;
+	esac
+	lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null
+	if [ -f "$TMPD/exit-home" ]; then
+		lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null
+	else
+		# back to whatever was open: the resumed framework repaints on its next update;
+		# a full-screen flash clears our last frame meanwhile
+		eips -c >/dev/null 2>&1 || true
+	fi
+	rm -f "$PIDF"
+	# background sync helper (experimental), if switched on in Device settings
+	if [ -f "$BASE/data/schedule" ] && ! grep -q off "$BASE/data/schedule"; then
+		"$BASE/bin/scheduler.sh" </dev/null >/dev/null 2>&1 &
+	fi
+}
+
+# Detach from KUAL (which lives inside the framework we're about to pause)
+if [ "$1" != "--fg" ]; then
+	if command -v setsid >/dev/null 2>&1; then setsid "$0" --fg </dev/null >/dev/null 2>&1 &
+	else nohup "$0" --fg </dev/null >/dev/null 2>&1 &
+	fi
+	exit 0
+fi
+run

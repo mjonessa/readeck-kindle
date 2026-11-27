@@ -1,0 +1,61 @@
+/* Readeck article HTML -> styled blocks, keeping enough DOM information
+ * (element paths, text offsets) to map highlights to Readeck annotations. */
+#ifndef RK_HTML_H
+#define RK_HTML_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+	B_TITLE,
+	B_META,
+	B_PARA,
+	B_H1,
+	B_H2,
+	B_H3,
+	B_LI,
+	B_QUOTE,
+	B_PRE,
+	B_CAPTION,
+	B_HR,
+	B_IMG,
+	B__COUNT
+} block_type;
+
+enum { S_BOLD = 1, S_ITALIC = 2, S_MONO = 4, S_LINK = 8 };
+
+typedef struct {
+	uint32_t start, end; /* byte range in block text */
+	uint8_t  flags;
+} run;
+
+typedef struct {
+	block_type type;
+	int        level;   /* list / quote nesting */
+	char*      text;    /* UTF-8 */
+	size_t     len;
+	run*       runs;    /* style runs covering text (may be empty = plain) */
+	size_t     nruns;
+	char*      path;    /* element selector, e.g. "section/p[3]" ("" for synthetic blocks) */
+	uint32_t*  raw;     /* raw[i] = DOM text offset (UTF-16 units) of byte i within path's element; len+1 entries */
+	char*      src;     /* B_IMG: image URL */
+} block;
+
+typedef struct {
+	block* v;
+	size_t n, cap;
+	size_t total_len;
+} doc;
+
+int     html_to_doc(const char* html, doc* out);
+block*  doc_add(doc* d, block_type t, int level, const char* text, size_t len);
+void    doc_free(doc* d);
+uint8_t block_flags_at(const block* b, size_t off);
+
+/* Calls cb for every <img src> in the HTML (used to download images) */
+void html_each_image(const char* html, void (*cb)(void* u, const char* src), void* u);
+
+/* Stable file name for an image URL: <16 hex>.<ext> */
+void html_image_name(const char* src, char* out, size_t n);
+
+#endif

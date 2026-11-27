@@ -1,0 +1,127 @@
+/* CLI for exercising sync without the UI (also used by bin/sync.sh on the Kindle):
+ *   rk-cli <base_dir> sync | list [all] | progress <id> <pct> | archive <id> | fav <id> 0|1
+ *          label <id> +name|-name | pin <id> | exclude <id> | fetch <id> | oauth | hl <id> <sel> <a> <b> <color>
+ */
+#include "../src/api.h"
+#include "../src/config.h"
+#include "../src/store.h"
+#include "../src/sync.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static void cb(void* u, const char* msg, int done, int total)
+{
+	(void) u;
+	fprintf(stderr, "  %s %d/%d\n", msg, done, total);
+}
+
+int main(int argc, char** argv)
+{
+	if (argc < 3) {
+		fprintf(stderr, "usage: %s <base_dir> <command> ...\n", argv[0]);
+		return 2;
+	}
+	rk_config cfg;
+	config_defaults(&cfg, argv[1]);
+	char p[1100];
+	snprintf(p, sizeof(p), "%s/config.ini", argv[1]);
+	config_load(&cfg, p);
+	settings_load(&cfg);
+	rk_store st;
+	if (store_open(&st, cfg.data_dir)) { fprintf(stderr, "library.json unreadable\n"); return 1; }
+	const char* tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
+
+	const char* cmd = argv[2];
+	rk_item*    it  = argc >= 4 ? store_find(&st, argv[3]) : NULL;
+	int         rc  = 0;
+	if (!strcmp(cmd, "sync")) {
+		sync_result r;
+		rc = sync_run(&cfg, &st, tmp, getenv("RK_QUIET") ? NULL : cb, NULL, &r);
+		printf("rc=%d pushed=%d added=%d removed=%d downloaded=%d highlights=%d errors=%d pending=%d %s\n", rc,
+		       r.pushed, r.added, r.removed, r.downloaded, r.highlights, r.errors, r.pending, r.error);
+		if (getenv("RK_DETAIL")) fputs(r.detail, stdout);
+	} else if (!strcmp(cmd, "list")) {
+		bool all = argc >= 4 && !strcmp(argv[3], "all");
+		for (size_t i = 0; i < st.count; i++) {
+			rk_item* x = &st.items[i];
+			if (!all && !x->downloaded) continue;
+			printf("%s\t%3d%%%s%s%s%s%s%s\t%s\n", x->id, x->progress, x->dirty ? " dirty" : "",
+			       x->want_archive ? " archive" : "", x->pinned ? " pinned" : "", item_is_favourite(x) ? " fav" : "",
+			       x->downloaded ? "" : " (not on kindle)", x->in_rule ? " rule" : "", x->title);
+		}
+	} else if (!strcmp(cmd, "progress") && it && argc >= 5) {
+		int pct = atoi(argv[4]);
+		store_set_progress(&st, it, pct / 100.0, pct);
+	} else if (!strcmp(cmd, "archive") && it) {
+		store_mark_archive(&st, it);
+	} else if (!strcmp(cmd, "fav") && it && argc >= 5) {
+		store_set_favourite(&st, it, atoi(argv[4]) != 0);
+	} else if (!strcmp(cmd, "label") && it && argc >= 5) {
+		store_change_label(&st, it, argv[4] + 1, argv[4][0] == '+');
+	} else if (!strcmp(cmd, "pin") && it) {
+		it->pinned = !it->pinned;
+	} else if (!strcmp(cmd, "exclude") && it) {
+		it->excluded = true;
+		it->pinned   = false;
+	} else if (!strcmp(cmd, "fetch") && argc >= 4) {
+		char err[256] = "";
+		rc = sync_fetch_one(&cfg, &st, tmp, argv[3], err, sizeof(err));
+		printf("fetch rc=%d %s\n", rc, err);
+	} else if (!strcmp(cmd, "hl") && it && argc >= 8) {
+		rk_highlights h;
+		hl_load(&st, it->id, &h);
+		rk_highlight* x = hl_add(&h);
+		snprintf(x->start_sel, sizeof(x->start_sel), "%s", argv[4]);
+		snprintf(x->end_sel, sizeof(x->end_sel), "%s", argv[4]);
+		x->start_off = atoi(argv[5]);
+		x->end_off   = atoi(argv[6]);
+		snprintf(x->color, sizeof(x->color), "%s", argv[7]);
+		x->text  = strdup("cli highlight");
+		x->dirty = true;
+		hl_save(&st, it->id, &h);
+		hl_free(&h);
+	} else if (!strcmp(cmd, "hls") && it) {
+		rk_highlights h;
+		hl_load(&st, it->id, &h);
+		for (size_t i = 0; i < h.n; i++)
+			printf("%s %s %d-%d %s%s%s\n", h.v[i].id, h.v[i].start_sel, h.v[i].start_off, h.v[i].end_off, h.v[i].color,
+			       h.v[i].dirty ? " dirty" : "", h.v[i].deleted ? " deleted" : "");
+		hl_free(&h);
+	} else if (!strcmp(cmd, "hldel") && it && argc >= 5) {
+		rk_highlights h;
+		hl_load(&st, it->id, &h);
+		for (size_t i = 0; i < h.n; i++)
+			if (!strcmp(h.v[i].id, argv[4])) h.v[i].deleted = true;
+		hl_save(&st, it->id, &h);
+		hl_free(&h);
+	} else if (!strcmp(cmd, "oauth")) {
+		api_ctx a;
+		api_init(&a, &cfg, tmp);
+		oauth_flow f;
+		char       err[300] = "", tok[512] = "";
+		if (oauth_start(&a, cfg.server, &f, err, sizeof(err))) { printf("oauth start failed: %s\n", err); return 1; }
+		printf("code %s at %s\n", f.user_code, f.verify_uri_complete);
+		fflush(stdout);
+		for (int i = 0; i < 30; i++) {
+			int r = oauth_poll(&a, cfg.server, &f, tok, sizeof(tok), err, sizeof(err));
+			if (r == 1) {
+				snprintf(cfg.token, sizeof(cfg.token), "%s", tok);
+				settings_save(&cfg);
+				printf("token saved\n");
+				break;
+			}
+			if (r < 0) { printf("oauth failed: %s\n", err); rc = 1; break; }
+			sleep((unsigned) f.interval);
+		}
+	} else {
+		fprintf(stderr, "unknown command or id\n");
+		rc = 2;
+	}
+	store_save(&st);
+	store_close(&st);
+	return rc < 0 ? 1 : rc;
+}

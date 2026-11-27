@@ -1,0 +1,439 @@
+#include "gfx.h"
+
+#include <fbink.h>
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+gfx_info G;
+
+static int           fbfd = -1;
+static FBInkConfig   base;
+static FBInkState    state;
+static FBInkOTConfig mono_ot; /* holds the mono font set (fbink_add_ot_font_v2) */
+static bool          have_mono;
+static uint32_t      portrait_rota;
+
+/* ---- width cache ---- */
+typedef struct {
+	char*   s;
+	uint8_t flags;
+	uint16_t px;
+	int     w;
+} wc_entry;
+static wc_entry* wc;
+static size_t    wc_cap, wc_n;
+
+static uint64_t wc_hash(const char* s, uint8_t f, int px)
+{
+	uint64_t h = 1469598103934665603ULL ^ ((uint64_t) f << 16) ^ (uint64_t) px;
+	for (; *s; s++) h = (h ^ (unsigned char) *s) * 1099511628211ULL;
+	return h;
+}
+
+static void wc_clear(void)
+{
+	for (size_t i = 0; i < wc_cap; i++) free(wc[i].s);
+	free(wc);
+	wc     = NULL;
+	wc_cap = wc_n = 0;
+}
+
+static wc_entry* wc_find(const char* s, uint8_t f, int px, bool insert)
+{
+	if (!wc_cap || (insert && wc_n * 2 >= wc_cap)) {
+		size_t    ncap = wc_cap ? wc_cap * 2 : 4096;
+		wc_entry* n    = calloc(ncap, sizeof(*n));
+		if (!n) return NULL;
+		for (size_t i = 0; i < wc_cap; i++) {
+			if (!wc[i].s) continue;
+			size_t j = wc_hash(wc[i].s, wc[i].flags, wc[i].px) & (ncap - 1);
+			while (n[j].s) j = (j + 1) & (ncap - 1);
+			n[j] = wc[i];
+		}
+		free(wc);
+		wc     = n;
+		wc_cap = ncap;
+	}
+	size_t j = wc_hash(s, f, px) & (wc_cap - 1);
+	while (wc[j].s) {
+		if (wc[j].flags == f && wc[j].px == px && !strcmp(wc[j].s, s)) return &wc[j];
+		j = (j + 1) & (wc_cap - 1);
+	}
+	if (!insert) return NULL;
+	wc[j].s     = strdup(s);
+	wc[j].flags = f;
+	wc[j].px    = (uint16_t) px;
+	wc[j].w     = -1;
+	wc_n++;
+	return &wc[j];
+}
+
+/* ---- setup ---- */
+
+int gfx_open(int dpi_override)
+{
+	fbfd = fbink_open();
+	if (fbfd < 0) return -1;
+	memset(&base, 0, sizeof(base));
+	base.is_quiet = true;
+	if (fbink_init(fbfd, &base) < 0) return -1;
+	fbink_get_state(&base, &state);
+	G.W = G.native_w = (int) state.screen_width;
+	G.H = G.native_h = (int) state.screen_height;
+	G.dpi            = dpi_override > 0 ? dpi_override : 300; /* Oasis: 300 ppi */
+	if (dpi_override <= 0 && state.screen_dpi >= 200) G.dpi = (int) state.screen_dpi;
+	G.hw_invert      = state.can_hw_invert;
+	portrait_rota    = state.current_rota;
+	return 0;
+}
+
+void gfx_close(void)
+{
+	if (fbfd < 0) return;
+	fbink_free_ot_fonts();
+	if (have_mono) fbink_free_ot_fonts_v2(&mono_ot);
+	fbink_close(fbfd);
+	fbfd = -1;
+	wc_clear();
+}
+
+int gfx_load_fonts(const char* const reg[4], const char* mono)
+{
+	static const FONT_STYLE_T st[4] = { FNT_REGULAR, FNT_ITALIC, FNT_BOLD, FNT_BOLD_ITALIC };
+	fbink_free_ot_fonts();
+	if (fbink_add_ot_font(reg[0], FNT_REGULAR)) return -1;
+	for (int i = 1; i < 4; i++)
+		if (!reg[i] || fbink_add_ot_font(reg[i], st[i])) fbink_add_ot_font(i == 3 && reg[2] ? reg[2] : reg[0], st[i]);
+	if (have_mono) fbink_free_ot_fonts_v2(&mono_ot);
+	memset(&mono_ot, 0, sizeof(mono_ot));
+	have_mono = mono && !fbink_add_ot_font_v2(mono, FNT_REGULAR, &mono_ot);
+	if (have_mono) {
+		fbink_add_ot_font_v2(mono, FNT_BOLD, &mono_ot);
+		fbink_add_ot_font_v2(mono, FNT_ITALIC, &mono_ot);
+	}
+	wc_clear();
+	return 0;
+}
+
+int gfx_set_rotation(int rotation)
+{
+	if (rotation == G.rotation) return 0;
+	/* native portrait on Kindle is FB_ROTATE_UR (0); landscape = clockwise */
+	/* landscape = the portrait rotation turned a quarter clockwise, in native terms */
+	uint32_t rota = rotation ? (portrait_rota + 3) % 4 : portrait_rota;
+	int      rc   = fbink_set_fb_info(fbfd, rota, KEEP_CURRENT_BITDEPTH, KEEP_CURRENT_GRAYSCALE, &base);
+	if (rc < 0) return -1;
+	fbink_get_state(&base, &state);
+	G.rotation = rotation;
+	G.W        = (int) state.screen_width;
+	G.H        = (int) state.screen_height;
+	if (rotation && G.W < G.H) { int t = G.W; G.W = G.H; G.H = t; } /* fake fb / odd drivers */
+	if (!rotation && G.W > G.H) { int t = G.W; G.W = G.H; G.H = t; }
+	return 0;
+}
+
+void gfx_set_dark(bool dark)
+{
+	G.dark            = dark;
+	base.is_nightmode = dark && G.hw_invert;
+	base.is_inverted  = dark && !G.hw_invert;
+}
+
+/* ---- text ---- */
+
+static FONT_STYLE_T style_of(uint8_t f)
+{
+	bool b = f & TX_BOLD, i = f & TX_ITALIC;
+	return b && i ? FNT_BOLD_ITALIC : b ? FNT_BOLD : i ? FNT_ITALIC : FNT_REGULAR;
+}
+
+static void ot_setup(FBInkOTConfig* ot, uint8_t flags, int px)
+{
+	memset(ot, 0, sizeof(*ot));
+	ot->size_px = (unsigned short) px;
+	if ((flags & TX_MONO) && have_mono) {
+		ot->font  = mono_ot.font;
+		ot->style = (flags & TX_BOLD) ? FNT_BOLD : FNT_REGULAR;
+	} else {
+		ot->style = style_of(flags);
+	}
+}
+
+static int measure_raw(const char* s, uint8_t flags, int px)
+{
+	FBInkOTConfig ot;
+	ot_setup(&ot, flags, px);
+	ot.compute_only   = true;
+	ot.margins.top    = 0;
+	ot.margins.left   = 0;
+	ot.margins.right  = 0;
+	FBInkOTFit  fit;
+	FBInkConfig c = base;
+	c.no_refresh  = true;
+	memset(&fit, 0, sizeof(fit));
+	int rv = fbink_print_ot(fbfd, s, &ot, &c, &fit);
+	if (rv < 0 && rv != -ENOSPC) return 0;
+	if (fit.computed_lines > 1) return G.W; /* wider than the screen */
+	return fit.bbox.width;
+}
+
+int gfx_text_width(const char* s, uint8_t flags, int px)
+{
+	if (!*s) return 0;
+	flags &= (uint8_t) ~TX_LINK;
+	wc_entry* e = wc_find(s, flags, px, true);
+	if (!e) return measure_raw(s, flags, px);
+	if (e->w < 0) e->w = measure_raw(s, flags, px);
+	return e->w;
+}
+
+int gfx_space_width(uint8_t flags, int px)
+{
+	int a = gfx_text_width("n n", flags, px), b = gfx_text_width("nn", flags, px);
+	int w = a - b;
+	return w > 0 ? w : px / 4;
+}
+
+static bool white_text;
+
+static int print_at(int x, int y, int box_w, int box_h, const char* s, uint8_t flags, int px, bool centered, bool measure)
+{
+	if (box_w <= 4 || box_h <= 0) return -1;
+	FBInkOTConfig ot;
+	ot_setup(&ot, flags, px);
+	ot.margins.top    = (short) y;
+	ot.margins.left   = (short) x;
+	ot.margins.right  = (short) (G.W - (x + box_w) > 0 ? G.W - (x + box_w) : 0);
+	ot.margins.bottom = (short) (G.H - (y + box_h) > 0 ? G.H - (y + box_h) : 0);
+	ot.is_centered    = centered;
+	ot.compute_only   = measure;
+	FBInkOTFit  fit;
+	FBInkConfig c = base;
+	c.no_refresh  = true;
+	c.is_bgless   = true; /* keep highlight backgrounds under the text */
+	memset(&fit, 0, sizeof(fit));
+	int rv = fbink_print_ot(fbfd, s, &ot, &c, &fit);
+	if (rv < 0 && rv != -ENOSPC) return -1;
+	if ((flags & TX_LINK) && !measure && fit.bbox.width) {
+		int uw = (int) fit.bbox.width;
+		int ux = centered ? x + (box_w - uw) / 2 : x;
+		gfx_fill(ux, y + px + px / 10, uw, px / 16 > 1 ? px / 16 : 1, 0x55);
+	}
+	return (int) fit.bbox.height;
+}
+
+/* DejaVu Serif lacks a few symbols the UI uses; draw those with the Sans Mono face */
+static bool is_symbol(const unsigned char* p, int* len)
+{
+	static const char* const SYM[] = { "\xE2\x98\x85", "\xE2\x98\x86", "\xE2\x9C\x93", "\xE2\x8C\xAB", "\xE2\x87\x85", NULL };
+	for (int i = 0; SYM[i]; i++)
+		if (!strncmp((const char*) p, SYM[i], 3)) { *len = 3; return true; }
+	return false;
+}
+
+static int text_plain(int x, int y, int max_w, const char* s, uint8_t flags, int px, int align);
+
+int gfx_text(int x, int y, int max_w, const char* s, uint8_t flags, int px, int align)
+{
+	if (!s || !*s || max_w <= 0) return 0;
+	bool any = false;
+	int  l;
+	for (const unsigned char* p = (const unsigned char*) s; *p; p++)
+		if (*p == 0xE2 && is_symbol(p, &l)) { any = true; break; }
+	if (!any || (flags & TX_MONO) || !have_mono) return text_plain(x, y, max_w, s, flags, px, align);
+	/* split into runs */
+	char   pieces[16][256];
+	bool   sym[16];
+	int    n = 0, total = 0, widths[16];
+	const unsigned char* p = (const unsigned char*) s;
+	while (*p && n < 16) {
+		size_t k = 0;
+		bool   is = *p == 0xE2 && is_symbol(p, &l);
+		if (is) { memcpy(pieces[n], p, 3); k = 3; p += 3; }
+		else {
+			while (*p && !(*p == 0xE2 && is_symbol(p, &l)) && k < 250) pieces[n][k++] = (char) *p++;
+		}
+		pieces[n][k] = 0;
+		sym[n]       = is;
+		widths[n]    = gfx_text_width(pieces[n], is ? TX_MONO : flags, px);
+		total += widths[n];
+		n++;
+	}
+	int cx = x + (align == AL_CENTER ? (max_w - total) / 2 : align == AL_RIGHT ? max_w - total : 0);
+	if (cx < x) cx = x;
+	for (int i = 0; i < n; i++) {
+		int room = x + max_w - cx;
+		if (room <= 0) break;
+		cx += text_plain(cx, y, room, pieces[i], sym[i] ? TX_MONO : flags, px, AL_LEFT);
+	}
+	return total;
+}
+
+static int text_plain(int x, int y, int max_w, const char* s, uint8_t flags, int px, int align)
+{
+	if (!s || !*s || max_w <= 0) return 0;
+	int w = gfx_text_width(s, flags, px);
+	char buf[1024];
+	const char* t = s;
+	if (w > max_w) {
+		/* truncate with an ellipsis */
+		size_t n = strlen(s);
+		if (n > sizeof(buf) - 4) n = sizeof(buf) - 4;
+		size_t lo = 0, hi = n;
+		while (lo < hi) {
+			size_t mid = (lo + hi + 1) / 2;
+			while (mid > 0 && (s[mid] & 0xC0) == 0x80) mid--;
+			memcpy(buf, s, mid);
+			memcpy(buf + mid, "\xE2\x80\xA6", 4);
+			if (gfx_text_width(buf, flags, px) <= max_w) lo = mid;
+			else {
+				if (mid == 0) break;
+				hi = mid - 1;
+				while (hi > 0 && (s[hi] & 0xC0) == 0x80) hi--;
+			}
+		}
+		memcpy(buf, s, lo);
+		memcpy(buf + lo, "\xE2\x80\xA6", 4);
+		t = buf;
+		w = gfx_text_width(buf, flags, px);
+	}
+	int dx = align == AL_CENTER ? (max_w - w) / 2 : align == AL_RIGHT ? max_w - w : 0;
+	print_at(x + dx, y, w + px * 2, px * 2, t, flags, px, false, false);
+	return w;
+}
+
+int gfx_text_inverse(int x, int y, int max_w, const char* s, uint8_t flags, int px, int align)
+{
+	FBInkConfig c = base;
+	c.fg_color    = FG_WHITE;
+	c.bg_color    = BG_BLACK;
+	fbink_update_pen_colors(&c);
+	white_text = true;
+	int w      = gfx_text(x, y, max_w, s, flags, px, align);
+	white_text = false;
+	fbink_update_pen_colors(&base);
+	return w;
+}
+
+int gfx_text_box(int x, int y, int w, int h, const char* s, uint8_t flags, int px, bool centered, bool measure_only)
+{
+	if (!s || !*s) return 0;
+	return print_at(x, y, w, h, s, flags, px, centered, measure_only);
+}
+
+/* ---- shapes ---- */
+
+void gfx_fill(int x, int y, int w, int h, uint8_t gray)
+{
+	if (x < 0) { w += x; x = 0; }
+	if (y < 0) { h += y; y = 0; }
+	if (x + w > G.W) w = G.W - x;
+	if (y + h > G.H) h = G.H - y;
+	if (w <= 0 || h <= 0) return;
+	FBInkRect   r = { (unsigned short) x, (unsigned short) y, (unsigned short) w, (unsigned short) h };
+	FBInkConfig c = base;
+	c.no_refresh  = true;
+	fbink_fill_rect_gray(fbfd, &c, &r, false, gray);
+}
+
+void gfx_frame(int x, int y, int w, int h, int t, uint8_t gray)
+{
+	gfx_fill(x, y, w, t, gray);
+	gfx_fill(x, y + h - t, w, t, gray);
+	gfx_fill(x, y, t, h, gray);
+	gfx_fill(x + w - t, y, t, h, gray);
+}
+
+void gfx_hatch(int x, int y, int w, int h, int kind)
+{
+	switch (kind) {
+	case 0: gfx_fill(x, y, w, h, 0xDD); break;                /* yellow: flat light grey */
+	case 1:                                                   /* red: diagonal-ish stripes */
+		for (int i = 0; i < w; i += 6) gfx_fill(x + i, y, 3, h, 0xC8);
+		break;
+	case 2:                                                   /* blue: horizontal lines */
+		for (int j = 0; j < h; j += 5) gfx_fill(x, y + j, w, 2, 0xC0);
+		break;
+	default:                                                  /* green: dots */
+		for (int j = 1; j < h; j += 5)
+			for (int i = 1; i < w; i += 5) gfx_fill(x + i, y + j, 2, 2, 0xA8);
+	}
+}
+
+void gfx_clear(void) { gfx_fill(0, 0, G.W, G.H, 0xFF); }
+
+/* ---- images ---- */
+
+static unsigned be16(const unsigned char* p) { return (unsigned) (p[0] << 8 | p[1]); }
+static unsigned be32(const unsigned char* p) { return (unsigned) p[0] << 24 | (unsigned) p[1] << 16 | (unsigned) p[2] << 8 | p[3]; }
+
+int gfx_image_size(const char* path, int* w, int* h)
+{
+	FILE* f = fopen(path, "rb");
+	if (!f) return -1;
+	unsigned char b[64 * 1024];
+	size_t        n = fread(b, 1, sizeof(b), f);
+	fclose(f);
+	*w = *h = 0;
+	if (n > 24 && !memcmp(b, "\x89PNG", 4)) {
+		*w = (int) be32(b + 16);
+		*h = (int) be32(b + 20);
+	} else if (n > 10 && (!memcmp(b, "GIF87a", 6) || !memcmp(b, "GIF89a", 6))) {
+		*w = b[6] | b[7] << 8;
+		*h = b[8] | b[9] << 8;
+	} else if (n > 26 && b[0] == 'B' && b[1] == 'M') {
+		*w = (int) (b[18] | b[19] << 8 | b[20] << 16 | (unsigned) b[21] << 24);
+		int hh = (int) (b[22] | b[23] << 8 | b[24] << 16 | (unsigned) b[25] << 24);
+		*h = hh < 0 ? -hh : hh;
+	} else if (n > 4 && b[0] == 0xFF && b[1] == 0xD8) {
+		size_t i = 2;
+		while (i + 9 < n) {
+			if (b[i] != 0xFF) { i++; continue; }
+			unsigned char m = b[i + 1];
+			if (m == 0xD8 || m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }
+			unsigned len = be16(b + i + 2);
+			if ((m >= 0xC0 && m <= 0xC3) || (m >= 0xC5 && m <= 0xC7) || (m >= 0xC9 && m <= 0xCB) || (m >= 0xCD && m <= 0xCF)) {
+				*h = (int) be16(b + i + 5);
+				*w = (int) be16(b + i + 7);
+				break;
+			}
+			i += 2 + len;
+		}
+	}
+	return (*w > 0 && *h > 0) ? 0 : -1;
+}
+
+int gfx_image(const char* path, int x, int y, int w, int h)
+{
+	FBInkConfig c   = base;
+	c.no_refresh    = true;
+	c.scaled_width  = (short) w;
+	c.scaled_height = (short) h;
+	c.ignore_alpha  = true;
+	c.is_nightmode  = false;
+	c.is_inverted   = false; /* keep photos positive in dark mode */
+	return fbink_print_image(fbfd, path, (short) x, (short) y, &c);
+}
+
+/* ---- refresh ---- */
+
+void gfx_refresh_rect(int x, int y, int w, int h, refresh_kind k)
+{
+	FBInkConfig c = base;
+	c.no_refresh  = false;
+	c.wfm_mode    = k == RF_FULL ? WFM_GC16 : k == RF_FAST ? WFM_DU : WFM_GL16;
+	c.is_flashing = k == RF_FULL;
+	fbink_refresh(fbfd, (uint32_t) y, (uint32_t) x, (uint32_t) w, (uint32_t) h, &c);
+}
+
+void gfx_refresh(refresh_kind k) { gfx_refresh_rect(0, 0, 0, 0, k); }
+
+void gfx_screenshot(const char* path)
+{
+	int (*dump)(const char*) = (int (*)(const char*)) dlsym(RTLD_DEFAULT, "fakefb_dump");
+	if (dump) dump(path);
+}

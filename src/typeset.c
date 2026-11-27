@@ -1,0 +1,519 @@
+#include "typeset.h"
+
+#include "gfx.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+	float   scale;
+	uint8_t flags;
+	int     indent;       /* in body_px/2 units */
+	float   space_before; /* in body_px */
+	bool    centered;
+	bool    can_justify;
+} bstyle;
+
+static bstyle style_for(const block* b)
+{
+	bstyle s = { 1.0f, 0, 0, 0.55f, false, true };
+	int    lv = b->level > 0 ? b->level : 1;
+	switch (b->type) {
+	case B_TITLE: s.scale = 1.55f; s.flags = TX_BOLD; s.space_before = 0; s.can_justify = false; break;
+	case B_META: s.scale = 0.85f; s.flags = TX_ITALIC; s.space_before = 0.35f; s.can_justify = false; break;
+	case B_H1: s.scale = 1.4f; s.flags = TX_BOLD; s.space_before = 1.3f; s.can_justify = false; break;
+	case B_H2: s.scale = 1.25f; s.flags = TX_BOLD; s.space_before = 1.2f; s.can_justify = false; break;
+	case B_H3: s.scale = 1.1f; s.flags = TX_BOLD; s.space_before = 1.0f; s.can_justify = false; break;
+	case B_LI: s.indent = 3 * lv; s.space_before = 0.25f; break;
+	case B_QUOTE: s.flags = TX_ITALIC; s.indent = 3 * lv; break;
+	case B_PRE: s.scale = 0.8f; s.flags = TX_MONO; s.indent = 1; s.can_justify = false; break;
+	case B_CAPTION: s.scale = 0.85f; s.flags = TX_ITALIC; s.centered = true; s.space_before = 0.3f; s.can_justify = false; break;
+	case B_IMG: s.space_before = 0.8f; break;
+	case B_HR: s.space_before = 0.8f; break;
+	default: break;
+	}
+	return s;
+}
+
+/* ---------------------------------------------------------------- building */
+
+typedef struct {
+	const doc*       d;
+	const ts_params* p;
+	ts_layout*       L;
+	int              col, colx, colw;
+	int              y;          /* within the page, absolute screen y */
+	bool             page_fresh; /* nothing placed in this column yet */
+	uint32_t         line;
+} ctx;
+
+static box* push_box(ts_layout* L)
+{
+	if (L->nboxes == L->cap) {
+		L->cap = L->cap ? L->cap * 2 : 1024;
+		box* n = realloc(L->boxes, L->cap * sizeof(box));
+		if (!n) abort();
+		L->boxes = n;
+	}
+	box* b = &L->boxes[L->nboxes++];
+	memset(b, 0, sizeof(*b));
+	return b;
+}
+
+static void new_page(ctx* c, uint32_t block, uint32_t off)
+{
+	ts_layout* L = c->L;
+	if (L->npages == L->pcap) {
+		L->pcap         = L->pcap ? L->pcap * 2 : 64;
+		L->page_start   = realloc(L->page_start, L->pcap * sizeof(size_t));
+		L->page_block   = realloc(L->page_block, L->pcap * sizeof(uint32_t));
+		L->page_off     = realloc(L->page_off, L->pcap * sizeof(uint32_t));
+		if (!L->page_start || !L->page_block || !L->page_off) abort();
+	}
+	L->page_start[L->npages] = L->nboxes;
+	L->page_block[L->npages] = block;
+	L->page_off[L->npages]   = off;
+	L->npages++;
+	c->col        = 0;
+	c->colx       = c->p->x;
+	c->y          = c->p->y;
+	c->page_fresh = true;
+}
+
+/* Make room for h px: next column or next page if needed */
+static void need(ctx* c, int h, uint32_t block, uint32_t off)
+{
+	if (c->y + h <= c->p->y + c->p->h || c->page_fresh) return;
+	if (c->col + 1 < c->p->cols) {
+		c->col++;
+		c->colx       = c->p->x + c->col * (c->colw + c->p->gap);
+		c->y          = c->p->y;
+		c->page_fresh = true;
+		return;
+	}
+	new_page(c, block, off);
+}
+
+typedef struct {
+	uint32_t off, len;
+	uint8_t  flags;
+	int      w;
+	bool     word_end;
+	bool     space_before;
+} seg;
+
+typedef struct {
+	seg*   v;
+	size_t n, cap;
+} segs;
+
+static void seg_push(segs* s, seg x)
+{
+	if (s->n == s->cap) {
+		s->cap = s->cap ? s->cap * 2 : 64;
+		s->v   = realloc(s->v, s->cap * sizeof(seg));
+		if (!s->v) abort();
+	}
+	s->v[s->n++] = x;
+}
+
+static int measure_slice(const block* b, uint32_t off, uint32_t len, uint8_t flags, int px)
+{
+	char  stackbuf[256];
+	char* t = len < sizeof(stackbuf) ? stackbuf : malloc(len + 1);
+	memcpy(t, b->text + off, len);
+	t[len] = '\0';
+	int w  = gfx_text_width(t, flags, px);
+	if (t != stackbuf) free(t);
+	return w;
+}
+
+static void emit_line(ctx* c, const block* b, size_t bi, const bstyle* st, int px, int lh, seg* v, size_t n, bool last,
+                      int indent_px)
+{
+	if (!n) return;
+	need(c, lh, (uint32_t) bi, v[0].off);
+	int line_w = c->colw - indent_px;
+	int total = 0, gaps = 0, sp = gfx_space_width(st->flags, px);
+	for (size_t i = 0; i < n; i++) {
+		if (i && v[i].space_before) { total += sp; gaps++; }
+		total += v[i].w;
+	}
+	bool  justify = c->p->justify && st->can_justify && !last && gaps > 0 && total > line_w * 3 / 4;
+	float extra   = justify ? (float) (line_w - total) / (float) gaps : 0;
+	int   x0      = c->colx + indent_px;
+	if (st->centered && total < line_w) x0 += (line_w - total) / 2;
+	float x  = (float) x0;
+	int   ty = (lh - px) / 2;
+	for (size_t i = 0; i < n; i++) {
+		if (i && v[i].space_before) x += (float) sp + extra;
+		box* bx      = push_box(c->L);
+		bx->kind     = BX_TEXT;
+		bx->x        = (int16_t) x;
+		bx->y        = (int16_t) c->y;
+		bx->w        = (int16_t) v[i].w;
+		bx->h        = (int16_t) lh;
+		bx->ty       = (int16_t) ty;
+		bx->flags    = (uint8_t) (v[i].flags | st->flags);
+		bx->px       = (uint8_t) (px > 255 ? 255 : px);
+		bx->block    = (uint32_t) bi;
+		bx->off      = v[i].off;
+		bx->len      = v[i].len;
+		bx->word_end = v[i].word_end;
+		bx->justified = justify;
+		bx->line     = c->line;
+		x += (float) v[i].w;
+	}
+	if (b->type == B_QUOTE) {
+		box* bar   = push_box(c->L);
+		bar->kind  = BX_BAR;
+		bar->x     = (int16_t) (c->colx + indent_px - c->p->body_px * 2 / 3);
+		bar->y     = (int16_t) c->y;
+		bar->w     = 3;
+		bar->h     = (int16_t) lh;
+		bar->block = (uint32_t) bi;
+		bar->line  = c->line;
+	}
+	c->line++;
+	c->y += lh;
+	c->page_fresh = false;
+}
+
+/* Split text into segments by spaces and style changes. Hard line breaks become a NUL-length marker. */
+static void segment_block(const block* b, const bstyle* st, int px, segs* out)
+{
+	out->n           = 0;
+	bool pending_sp  = false;
+	size_t i         = 0;
+	while (i < b->len) {
+		char ch = b->text[i];
+		if (ch == ' ') { pending_sp = true; i++; continue; }
+		if (ch == '\n') {
+			seg brk = { (uint32_t) i, 0, 0, 0, true, false };
+			seg_push(out, brk);
+			pending_sp = false;
+			i++;
+			continue;
+		}
+		size_t j = i;
+		while (j < b->len && b->text[j] != ' ' && b->text[j] != '\n') j++;
+		/* split [i, j) on style changes */
+		size_t k = i;
+		bool   first = true;
+		while (k < j) {
+			uint8_t f = block_flags_at(b, k);
+			size_t  e = k + 1;
+			while (e < j && block_flags_at(b, e) == f) e++;
+			while (e < j && (b->text[e] & 0xC0) == 0x80) e++;
+			seg s = { (uint32_t) k, (uint32_t) (e - k), f, 0, e == j, first && pending_sp };
+			s.w   = measure_slice(b, s.off, s.len, (uint8_t) (f | st->flags), px);
+			seg_push(out, s);
+			first = false;
+			k     = e;
+		}
+		pending_sp = false;
+		i          = j;
+	}
+}
+
+/* Break an over-long segment into chunks that fit `w` */
+static void split_long(const block* b, const seg* s, uint8_t flags, int px, int w, segs* out)
+{
+	uint32_t off = s->off, end = s->off + s->len;
+	bool     sp  = s->space_before;
+	while (off < end) {
+		uint32_t lo = off + 1, hi = end, best = off + 1;
+		while ((b->text[best] & 0xC0) == 0x80 && best < end) best++;
+		while (lo <= hi) {
+			uint32_t mid = (lo + hi) / 2;
+			while (mid < end && (b->text[mid] & 0xC0) == 0x80) mid++;
+			if (measure_slice(b, off, mid - off, flags, px) <= w) { best = mid; lo = mid + 1; }
+			else { if (mid == 0) break; hi = mid - 1; }
+		}
+		seg c = { off, best - off, s->flags, measure_slice(b, off, best - off, flags, px), best == end && s->word_end, sp };
+		seg_push(out, c);
+		sp  = false;
+		off = best;
+	}
+}
+
+static void layout_text_block(ctx* c, const block* b, size_t bi, const bstyle* st)
+{
+	int px        = (int) ((float) c->p->body_px * st->scale + 0.5f);
+	int lh        = (int) ((float) px * c->p->spacing + 0.5f);
+	int indent_px = st->indent * c->p->body_px / 2;
+	if (indent_px > c->colw / 3) indent_px = c->colw / 3;
+	int line_w    = c->colw - indent_px;
+	if (b->type == B_PRE) lh = (int) ((float) px * 1.3f + 0.5f);
+
+	segs all = { 0 }, fixed = { 0 };
+	segment_block(b, st, px, &all);
+	/* chop anything wider than a line */
+	for (size_t i = 0; i < all.n; i++) {
+		if (all.v[i].w > line_w) split_long(b, &all.v[i], (uint8_t) (all.v[i].flags | st->flags), px, line_w, &fixed);
+		else seg_push(&fixed, all.v[i]);
+	}
+
+	/* headings: keep with at least two lines of what follows */
+	if (b->type >= B_H1 && b->type <= B_H3) {
+		int total = 0;
+		for (size_t i = 0; i < fixed.n; i++) total += fixed.v[i].w;
+		int lines = total / (line_w > 0 ? line_w : 1) + 1;
+		need(c, lines * lh + 2 * (int) ((float) c->p->body_px * c->p->spacing), (uint32_t) bi, 0);
+	}
+
+	int    sp    = gfx_space_width(st->flags, px);
+	size_t start = 0;
+	int    w     = 0;
+	for (size_t i = 0; i < fixed.n; i++) {
+		seg* s = &fixed.v[i];
+		if (s->len == 0) { /* hard break */
+			emit_line(c, b, bi, st, px, lh, fixed.v + start, i - start, true, indent_px);
+			start = i + 1;
+			w     = 0;
+			continue;
+		}
+		int add = s->w + ((i > start && s->space_before) ? sp : 0);
+		if (i > start && w + add > line_w) {
+			/* never break inside a word: back up to the word start */
+			size_t brk = i;
+			while (brk > start && !fixed.v[brk].space_before) brk--;
+			if (brk == start) brk = i;
+			emit_line(c, b, bi, st, px, lh, fixed.v + start, brk - start, false, indent_px);
+			start = brk;
+			fixed.v[start].space_before = false;
+			w = 0;
+			for (size_t k = start; k <= i; k++) w += fixed.v[k].w + ((k > start && fixed.v[k].space_before) ? sp : 0);
+			continue;
+		}
+		w += add;
+	}
+	emit_line(c, b, bi, st, px, lh, fixed.v + start, fixed.n - start, true, indent_px);
+	free(all.v);
+	free(fixed.v);
+}
+
+static void layout_image(ctx* c, const block* b, size_t bi)
+{
+	char path[1200] = "";
+	int  iw = 0, ih = 0;
+	if (c->p->images && c->p->img_dir && b->src) {
+		char name[64];
+		html_image_name(b->src, name, sizeof(name));
+		snprintf(path, sizeof(path), "%s/%s", c->p->img_dir, name);
+		if (gfx_image_size(path, &iw, &ih)) iw = ih = 0;
+		if (strstr(name, ".webp")) iw = ih = 0; /* FBInk can't decode WebP */
+	}
+	if (iw <= 0 || ih <= 0) {
+		if (b->len) {
+			bstyle st = style_for(b);
+			st.flags  = TX_ITALIC;
+			st.scale  = 0.85f;
+			st.centered = true;
+			layout_text_block(c, b, bi, &st);
+		}
+		return;
+	}
+	int maxw = c->colw, maxh = c->p->h * 6 / 10;
+	int w = iw, h = ih;
+	if (w > maxw) { h = h * maxw / w; w = maxw; }
+	if (h > maxh) { w = w * maxh / h; h = maxh; }
+	if (w < 8 || h < 8) return;
+	need(c, h, (uint32_t) bi, 0);
+	box* bx  = push_box(c->L);
+	bx->kind = BX_IMAGE;
+	bx->x    = (int16_t) (c->colx + (c->colw - w) / 2);
+	bx->y    = (int16_t) c->y;
+	bx->w    = (int16_t) w;
+	bx->h    = (int16_t) h;
+	bx->block = (uint32_t) bi;
+	bx->line = c->line++;
+	c->y += h;
+	c->page_fresh = false;
+}
+
+int ts_layout_doc(const doc* d, const ts_params* p, ts_layout* L)
+{
+	memset(L, 0, sizeof(*L));
+	L->p = *p;
+	ctx c = { .d = d, .p = &L->p, .L = L };
+	c.colw = (p->w - (p->cols - 1) * p->gap) / (p->cols > 0 ? p->cols : 1);
+	new_page(&c, 0, 0);
+	for (size_t bi = 0; bi < d->n; bi++) {
+		const block* b  = &d->v[bi];
+		bstyle       st = style_for(b);
+		if (!c.page_fresh) {
+			int gap = (int) ((float) p->body_px * st.space_before);
+			c.y += gap;
+		}
+		if (b->type == B_HR) {
+			need(&c, p->body_px, (uint32_t) bi, 0);
+			box* bx  = push_box(L);
+			bx->kind = BX_HR;
+			bx->x    = (int16_t) (c.colx + c.colw / 3);
+			bx->y    = (int16_t) (c.y + p->body_px / 2);
+			bx->w    = (int16_t) (c.colw / 3);
+			bx->h    = 2;
+			bx->block = (uint32_t) bi;
+			c.y += p->body_px;
+			c.page_fresh = false;
+			continue;
+		}
+		if (b->type == B_IMG) { layout_image(&c, b, bi); continue; }
+		layout_text_block(&c, b, bi, &st);
+	}
+	/* drop a trailing empty page */
+	if (L->npages > 1 && L->page_start[L->npages - 1] == L->nboxes) L->npages--;
+	return 0;
+}
+
+void ts_free(ts_layout* l)
+{
+	free(l->boxes);
+	free(l->page_start);
+	free(l->page_block);
+	free(l->page_off);
+	memset(l, 0, sizeof(*l));
+}
+
+static double frac_at(const doc* d, uint32_t block, uint32_t off)
+{
+	if (!d->total_len) return 0;
+	size_t acc = 0;
+	for (size_t i = 0; i < block && i < d->n; i++) acc += d->v[i].len;
+	acc += off;
+	return (double) acc / (double) d->total_len;
+}
+
+double ts_page_fraction(const doc* d, const ts_layout* l, size_t page)
+{
+	if (page >= l->npages) return 1.0;
+	return frac_at(d, l->page_block[page], l->page_off[page]);
+}
+
+size_t ts_page_for_fraction(const doc* d, const ts_layout* l, double frac)
+{
+	size_t page = 0;
+	for (size_t i = 0; i < l->npages; i++) {
+		if (frac_at(d, l->page_block[i], l->page_off[i]) <= frac + 1e-9) page = i;
+		else break;
+	}
+	return page;
+}
+
+size_t ts_page_for_block(const ts_layout* l, size_t block)
+{
+	size_t page = 0;
+	for (size_t i = 0; i < l->npages; i++) {
+		if (l->page_block[i] <= block) page = i;
+		else break;
+	}
+	return page;
+}
+
+int pos_cmp(uint32_t b0, uint32_t o0, uint32_t b1, uint32_t o1)
+{
+	if (b0 != b1) return b0 < b1 ? -1 : 1;
+	return o0 < o1 ? -1 : o0 > o1;
+}
+
+/* ---------------------------------------------------------------- drawing */
+
+static void draw_slice(const doc* d, const box* first, const box* last)
+{
+	const block* b   = &d->v[first->block];
+	uint32_t     off = first->off, end = last->off + last->len;
+	size_t       len = end - off;
+	char         stackbuf[512];
+	char*        t   = len < sizeof(stackbuf) ? stackbuf : malloc(len + 1);
+	memcpy(t, b->text + off, len);
+	t[len] = '\0';
+	int w  = (last->x + last->w) - first->x;
+	gfx_text_box(first->x, first->y + first->ty, w + first->px * 3, first->px * 2, t, first->flags, first->px, false, false);
+	if (t != stackbuf) free(t);
+}
+
+void ts_draw_page(const doc* d, const ts_layout* l, size_t page, ts_hl_cb hl, void* u, uint32_t sb0, uint32_t so0,
+                  uint32_t sb1, uint32_t so1)
+{
+	if (page >= l->npages) return;
+	size_t a = l->page_start[page];
+	size_t z = page + 1 < l->npages ? l->page_start[page + 1] : l->nboxes;
+	bool   have_sel = pos_cmp(sb0, so0, sb1, so1) < 0;
+
+	/* backgrounds first: highlights and the live selection */
+	for (size_t i = a; i < z; i++) {
+		const box* bx = &l->boxes[i];
+		if (bx->kind != BX_TEXT) continue;
+		int ext = 0; /* extend over the following space so highlights read as one band */
+		if (i + 1 < z && l->boxes[i + 1].line == bx->line && l->boxes[i + 1].kind == BX_TEXT)
+			ext = l->boxes[i + 1].x - (bx->x + bx->w);
+		if (have_sel && pos_cmp(bx->block, bx->off, sb1, so1) < 0 && pos_cmp(bx->block, bx->off + bx->len, sb0, so0) > 0) {
+			bool next_in = i + 1 < z && pos_cmp(l->boxes[i + 1].block, l->boxes[i + 1].off, sb1, so1) < 0;
+			gfx_fill(bx->x, bx->y + 2, bx->w + (next_in ? ext : 0), bx->h - 4, 0xB0);
+			continue;
+		}
+		int k = hl ? hl(u, bx->block, bx->off) : -1;
+		if (k >= 0) {
+			bool next_hl = i + 1 < z && hl(u, l->boxes[i + 1].block, l->boxes[i + 1].off) >= 0;
+			if (k < 4) gfx_hatch(bx->x, bx->y + 2, bx->w + (next_hl ? ext : 0), bx->h - 4, k);
+			gfx_fill(bx->x, bx->y + bx->h - 3, bx->w + (next_hl ? ext : 0), k < 4 ? 2 : 3, 0x40);
+		}
+	}
+
+	for (size_t i = a; i < z;) {
+		const box* bx = &l->boxes[i];
+		if (bx->kind == BX_HR) { gfx_fill(bx->x, bx->y, bx->w, bx->h, 0x77); i++; continue; }
+		if (bx->kind == BX_BAR) { gfx_fill(bx->x, bx->y, bx->w, bx->h, 0x88); i++; continue; }
+		if (bx->kind == BX_IMAGE) {
+			const block* b = &d->v[bx->block];
+			char         name[64], path[1300];
+			html_image_name(b->src, name, sizeof(name));
+			snprintf(path, sizeof(path), "%s/%s", l->p.img_dir, name);
+			gfx_image(path, bx->x, bx->y, bx->w, bx->h);
+			i++;
+			continue;
+		}
+		/* group a run of same-style boxes on one unstretched line */
+		size_t j = i + 1;
+		if (!bx->justified) {
+			while (j < z && l->boxes[j].kind == BX_TEXT && l->boxes[j].line == bx->line &&
+			       l->boxes[j].flags == bx->flags && l->boxes[j].block == bx->block)
+				j++;
+		}
+		draw_slice(d, bx, &l->boxes[j - 1]);
+		i = j;
+	}
+}
+
+long ts_hit(const ts_layout* l, size_t page, int x, int y)
+{
+	if (page >= l->npages) return -1;
+	size_t a = l->page_start[page];
+	size_t z = page + 1 < l->npages ? l->page_start[page + 1] : l->nboxes;
+	long   best  = -1;
+	int    bestd = 1 << 30;
+	for (size_t i = a; i < z; i++) {
+		const box* b = &l->boxes[i];
+		if (b->kind != BX_TEXT) continue;
+		int dy = y < b->y ? b->y - y : y >= b->y + b->h ? y - (b->y + b->h) + 1 : 0;
+		int dx = x < b->x ? b->x - x : x > b->x + b->w ? x - (b->x + b->w) : 0;
+		if (dy > b->h) continue; /* too far from any line */
+		int d = dy * 4 + dx;
+		if (d < bestd) { bestd = d; best = (long) i; }
+	}
+	return bestd < 400 ? best : -1;
+}
+
+void ts_word_range(const doc* d, const ts_layout* l, long bi, uint32_t* block, uint32_t* start, uint32_t* end)
+{
+	(void) d;
+	const box* b = &l->boxes[bi];
+	long       s = bi, e = bi;
+	while (s > 0 && l->boxes[s - 1].kind == BX_TEXT && l->boxes[s - 1].block == b->block && !l->boxes[s - 1].word_end) s--;
+	while ((size_t) e + 1 < l->nboxes && !l->boxes[e].word_end && l->boxes[e + 1].block == b->block) e++;
+	*block = b->block;
+	*start = l->boxes[s].off;
+	*end   = l->boxes[e].off + l->boxes[e].len;
+}

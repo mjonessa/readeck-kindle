@@ -1,0 +1,44 @@
+# Optional. Everything here can also be set inside the app (Settings -> Device -> Server).
+# Values changed in the app are kept in data/settings.json and win over this file;
+# delete data/settings.json to go back to these.
+
+# Server URL, as you open it in a browser (with or without /api).
+# server = https://readeck.example.com
+# A Readeck API token (Profile -> API tokens). Not needed if you sign in from the app.
+# token =
+
+# Sync rule: newest | oldest | random | all, how many, and from: unread | reading | all
+# rule = newest
+# rule_count = 50
+# pool = unread
+# rule_label =
+# rule_favs = false
+# shuffle = sync          # random only: sync | daily | never
+# download_images = true
+
+# End of article: archive | read | none
+# finish = archive
+# show_end_screen = true
+
+# Reading
+# font = serif            # serif | sans | own (fonts/own/*.ttf)
+# font_size_pt = 11
+# spacing = normal        # tight | normal | loose
+# margins = normal        # narrow | normal | wide
+# justify = false
+# dark = false
+# orient = portrait       # portrait | landscape
+# landscape_cols = 2
+# swap_page_keys = false
+
+# Device
+# wifi_off_after_sync = true
+# exit_to_home = true
+# update_repo = owner/repo   # GitHub repo whose releases carry readeck-kindle.zip
+# dpi = 300
+
+# How the stock UI is paused while Readeck runs: pause (default) | stop | none
+# framework_mode = pause
+
+# If your server's certificate chain isn't trusted by the Kindle's curl
+# ca_bundle = /mnt/us/extensions/readeck/cacert.pem

@@ -1,0 +1,201 @@
+/* Shared application state and screen entry points */
+#ifndef RK_APP_H
+#define RK_APP_H
+
+#include "api.h"
+#include "config.h"
+#include "html.h"
+#include "input.h"
+#include "store.h"
+#include "sync.h"
+#include "typeset.h"
+#include "ui.h"
+
+#include <stdbool.h>
+#include <time.h>
+
+typedef enum {
+	SCR_LIBRARY,
+	SCR_LABELS,
+	SCR_BROWSE,
+	SCR_SYNC_SETTINGS,
+	SCR_DEVICE,
+	SCR_SERVER,
+	SCR_READER,
+	SCR_CONTENTS,
+	SCR_END,
+	SCR_LOG,
+} screen_id;
+
+typedef enum {
+	OV_NONE,
+	OV_SORT,        /* library sort menu */
+	OV_ITEM,        /* per-article actions */
+	OV_LABEL_PICK,  /* choose a label (for rule, browse, item) */
+	OV_MENU,        /* reader menu */
+	OV_TEXT,        /* reading settings */
+	OV_LIGHT,       /* frontlight */
+	OV_SELECT,      /* highlight toolbar */
+	OV_KEYBOARD,    /* note editor in the reader */
+	OV_COLLECTION,  /* pick a Readeck collection for the sync rule */
+} overlay_id;
+
+enum { LABEL_FOR_RULE = 1, LABEL_FOR_BROWSE, LABEL_FOR_ITEM, LABEL_FOR_LIBRARY };
+
+typedef struct {
+	rk_config cfg;
+	rk_store  st;
+	char      tmp[512];
+	screen_id screen, prev_screen;
+	overlay_id ov;
+	bool      running;
+	int       partials;
+	bool      woke;
+
+	/* status */
+	char      status[200];
+	char      err[300];
+	char      err_detail[1024];
+	bool      err_open;
+	time_t    synced_at;
+
+	/* library */
+	int       lib_filter;  /* 0 all, 1 in progress, 2 pinned, 3 favourites, 4 label */
+	char      lib_label[128];
+	size_t    lib_page;
+	size_t*   vis;
+	size_t    nvis;
+	char      item_id[64]; /* item for OV_ITEM / labels */
+	int       label_for;
+	size_t    label_page;
+
+	/* browse */
+	int       br_tab;      /* 0 reading list, 1 archived, 2 all */
+	bool      br_oldest, br_favs;
+	char      br_label[128];
+	int       br_offset;
+	long      br_total;
+	jval*     br_items;
+	char      br_msg[200];
+
+	/* collections (sync settings) */
+	jval*     colls;
+	char      coll_msg[200];
+
+	/* server setup */
+	char      srv_server[512];
+	char      srv_token[512];
+	int       srv_focus;   /* 0 server, 1 token */
+	bool      srv_use_token;
+	bool      kb_shift, kb_sym;
+	int       srv_stage;   /* 0 enter, 1 showing code, 2 done */
+	oauth_flow flow;
+	time_t    next_poll;
+	char      srv_msg[300];
+	char      ip[64];
+	char      setup_pin[8];
+
+	/* reader */
+	rk_item*  item;
+	char      rid[64];
+	doc       d;
+	ts_layout L;
+	size_t    page;
+	char      img_dir[1200];
+	rk_highlights hl;
+	bool      selecting;
+	uint32_t  sel_b0, sel_o0, sel_b1, sel_o1, anchor_b, anchor_o;
+	long      sel_hl;      /* existing highlight being edited, -1 = new */
+	char      sel_color[16];
+	char      note[600];
+	int       contents_tab;
+	size_t    contents_page;
+	bool      came_from_end;
+} app_t;
+
+extern app_t A;
+
+/* actions (hit-box ids) */
+enum {
+	ACT_NONE = 0,
+	/* library */
+	A_LIB_BROWSE = 100, A_LIB_SYNC, A_LIB_SETTINGS, A_LIB_EXIT, A_LIB_FILTER, A_LIB_LABELS, A_LIB_SORT, A_LIB_OPEN,
+	A_LIB_HOLD_HINT, A_LIB_PREV, A_LIB_NEXT, A_SORT_PICK, A_OV_CLOSE, A_ERR_RETRY, A_ERR_DETAILS, A_ERR_DISMISS,
+	A_ITEM_OPEN, A_ITEM_FAV, A_ITEM_READ, A_ITEM_PIN, A_ITEM_LABELS, A_ITEM_REFRESH, A_ITEM_ARCHIVE, A_ITEM_REMOVE,
+	A_LABEL_PICK, A_LABEL_PREV, A_LABEL_NEXT, A_LABEL_ANY, A_LIB_CLEAR_LABEL,
+	/* labels screen */
+	A_LABELS_BACK = 200, A_LABELS_FAVS, A_LABELS_PICK,
+	/* browse */
+	A_BR_BACK = 300, A_BR_TAB, A_BR_SORT, A_BR_LABEL, A_BR_FAVS, A_BR_GET, A_BR_GET_PAGE, A_BR_PREV, A_BR_NEXT, A_BR_RETRY,
+	/* sync settings */
+	A_SS_BACK = 400, A_SS_DEVICE, A_SS_MODE, A_SS_DEC, A_SS_INC, A_SS_POOL, A_SS_LABEL, A_SS_FAVS, A_SS_SHUFFLE,
+	A_SS_FINISH, A_SS_ENDSCREEN, A_SS_ONOPEN, A_SS_ONEXIT, A_SS_SYNCNOW, A_SS_IMAGES, A_SS_COLL, A_COLL_PICK, A_COLL_NONE,
+	/* device */
+	A_DV_BACK = 500, A_DV_SERVER, A_DV_CLEAR_IMG, A_DV_CLEAR_ALL, A_DV_SCHED, A_DV_EXIT, A_DV_WIFI, A_DV_UPDATE, A_DV_LOG,
+	/* server */
+	A_SV_BACK = 600, A_SV_FOCUS, A_SV_CONNECT, A_SV_TOGGLE_TOKEN, A_SV_CANCEL, A_SV_KEY, A_SV_SIGNOUT,
+	/* reader */
+	A_RD_LIBRARY = 700, A_RD_CONTENTS, A_RD_TEXT, A_RD_LIGHT, A_RD_FINISH, A_RD_ARCHIVE, A_RD_SLIDER, A_RD_START,
+	A_TX_ROW, A_TX_DONE, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
+	A_SEL_COLOR, A_SEL_SAVE, A_SEL_NOTE, A_SEL_CANCEL, A_SEL_REMOVE,
+	A_CT_BACK, A_CT_TAB, A_CT_GO, A_CT_GOTO, A_CT_PREV, A_CT_NEXT,
+	A_END_ARCHIVE, A_END_READ, A_END_LEAVE, A_END_FAV, A_END_BACK, A_END_NEXT,
+	A_LOG_BACK,
+};
+
+/* main.c */
+void app_redraw(bool full);
+void app_refresh(bool full);
+void app_status(const char* msg);
+void app_sync(bool full);
+void app_set_screen(screen_id s);
+void app_save_settings(void);
+void app_apply_reading_settings(void);
+int  app_body_px(void);
+void app_clock(char* out, size_t n);
+void app_battery(char* out, size_t n);
+
+/* screens_lib.c */
+void lib_draw(void);
+void lib_action(const hit* h, const in_event* ev);
+void lib_hold(int x, int y);
+void labels_draw(void);
+void labels_action(const hit* h);
+void browse_open(void);
+void browse_draw(void);
+void browse_action(const hit* h);
+void label_pick_draw(void);
+void label_pick_action(const hit* h);
+void log_draw(void);
+int  lib_build_visible(void);
+
+/* screens_settings.c */
+void ss_draw(void);
+void ss_action(const hit* h);
+void dv_draw(void);
+void dv_action(const hit* h);
+void server_open(void);
+void server_close(void);
+void server_draw(void);
+void server_action(const hit* h);
+void server_tick(void);
+void server_fd(void);
+void keyboard_draw(int y, int h);
+void keyboard_type(char* buf, size_t n, int key);
+
+/* screens_reader.c */
+void reader_open(rk_item* it);
+void reader_close(void);
+void reader_draw(void);
+void reader_event(const in_event* ev);
+void reader_action(const hit* h, const in_event* ev);
+void reader_relayout(void);
+void reader_save(void);
+void contents_draw(void);
+void contents_action(const hit* h);
+void end_draw(void);
+void end_action(const hit* h);
+void sleep_draw(void);
+void finish_article(finish_action how, bool next);
+
+#endif

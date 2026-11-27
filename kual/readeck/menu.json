@@ -1,0 +1,14 @@
+{
+	"items": [
+		{
+			"name": "Readeck",
+			"priority": 0,
+			"items": [
+				{ "name": "Open Readeck", "priority": 1, "action": "bin/readeck.sh", "exitmenu": true },
+				{ "name": "Sync in background", "priority": 2, "action": "bin/sync.sh", "exitmenu": false },
+				{ "name": "Show last log", "priority": 3, "action": "bin/showlog.sh", "exitmenu": false },
+				{ "name": "Stop background sync", "priority": 4, "action": "bin/stop-scheduler.sh", "exitmenu": false }
+			]
+		}
+	]
+}

@@ -1,0 +1,489 @@
+#include "store.h"
+
+#include "json.h"
+
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+void item_set_str(char** dst, const char* src)
+{
+	free(*dst);
+	*dst = strdup(src ? src : "");
+}
+
+static void copy_id(char* dst, size_t n, const char* src)
+{
+	size_t j = 0;
+	for (size_t i = 0; src[i] && j + 1 < n; i++) {
+		char c = src[i];
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_')
+			dst[j++] = c;
+	}
+	dst[j] = '\0';
+}
+
+void store_article_path(const rk_store* s, const char* id, char* out, size_t n)
+{
+	snprintf(out, n, "%s/articles/%s.html", s->dir, id);
+}
+void store_image_dir(const rk_store* s, const char* id, char* out, size_t n)
+{
+	snprintf(out, n, "%s/img/%s", s->dir, id);
+}
+void store_hl_path(const rk_store* s, const char* id, char* out, size_t n)
+{
+	snprintf(out, n, "%s/hl/%s.json", s->dir, id);
+}
+
+rk_item* store_find(rk_store* s, const char* id)
+{
+	char clean[64];
+	copy_id(clean, sizeof(clean), id);
+	for (size_t i = 0; i < s->count; i++)
+		if (!strcmp(s->items[i].id, clean)) return &s->items[i];
+	return NULL;
+}
+
+rk_item* store_add(rk_store* s, const char* id)
+{
+	if (s->count == s->cap) {
+		size_t   cap = s->cap ? s->cap * 2 : 64;
+		rk_item* n   = realloc(s->items, cap * sizeof(*n));
+		if (!n) return NULL;
+		s->items = n;
+		s->cap   = cap;
+	}
+	rk_item* it = &s->items[s->count++];
+	memset(it, 0, sizeof(*it));
+	copy_id(it->id, sizeof(it->id), id);
+	item_set_str(&it->title, "");
+	item_set_str(&it->site, "");
+	item_set_str(&it->url, "");
+	return it;
+}
+
+static void item_free(rk_item* it)
+{
+	free(it->title);
+	free(it->site);
+	free(it->url);
+	free(it->add_labels);
+	free(it->del_labels);
+	for (int i = 0; i < it->nlabels; i++) free(it->labels[i]);
+}
+
+static void rm_tree(const char* path)
+{
+	DIR* d = opendir(path);
+	if (!d) { unlink(path); return; }
+	struct dirent* e;
+	while ((e = readdir(d))) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+		char p[1400];
+		snprintf(p, sizeof(p), "%s/%s", path, e->d_name);
+		rm_tree(p);
+	}
+	closedir(d);
+	rmdir(path);
+}
+
+void store_delete_files(rk_store* s, rk_item* it)
+{
+	char p[1200];
+	store_article_path(s, it->id, p, sizeof(p));
+	unlink(p);
+	store_image_dir(s, it->id, p, sizeof(p));
+	rm_tree(p);
+	it->downloaded = false;
+	it->bytes      = 0;
+}
+
+void store_remove(rk_store* s, const char* id)
+{
+	for (size_t i = 0; i < s->count; i++) {
+		if (strcmp(s->items[i].id, id)) continue;
+		store_delete_files(s, &s->items[i]);
+		char p[1200];
+		store_hl_path(s, s->items[i].id, p, sizeof(p));
+		unlink(p);
+		item_free(&s->items[i]);
+		memmove(&s->items[i], &s->items[i + 1], (s->count - i - 1) * sizeof(rk_item));
+		s->count--;
+		return;
+	}
+}
+
+static size_t du(const char* path)
+{
+	struct stat st;
+	if (stat(path, &st)) return 0;
+	if (!S_ISDIR(st.st_mode)) return (size_t) st.st_size;
+	size_t total = 0;
+	DIR*   d     = opendir(path);
+	if (!d) return 0;
+	struct dirent* e;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		char p[1400];
+		snprintf(p, sizeof(p), "%s/%s", path, e->d_name);
+		total += du(p);
+	}
+	closedir(d);
+	return total;
+}
+
+size_t store_measure(rk_store* s, rk_item* it)
+{
+	char p[1200];
+	store_article_path(s, it->id, p, sizeof(p));
+	size_t n = du(p);
+	store_image_dir(s, it->id, p, sizeof(p));
+	n += du(p);
+	it->bytes = n;
+	return n;
+}
+
+bool item_has_label(const rk_item* it, const char* label)
+{
+	for (int i = 0; i < it->nlabels; i++)
+		if (!strcmp(it->labels[i], label)) return true;
+	return false;
+}
+
+void item_set_labels(rk_item* it, const char* const* labels, int n)
+{
+	for (int i = 0; i < it->nlabels; i++) free(it->labels[i]);
+	it->nlabels = 0;
+	for (int i = 0; i < n && i < RK_MAX_LABELS; i++) it->labels[it->nlabels++] = strdup(labels[i]);
+}
+
+bool item_pending(const rk_item* it)
+{
+	return it->dirty || it->want_archive || it->want_mark || (it->add_labels && *it->add_labels) ||
+	       (it->del_labels && *it->del_labels);
+}
+
+bool item_is_favourite(const rk_item* it) { return it->want_mark ? it->mark_value : it->server_marked; }
+
+int store_open(rk_store* s, const char* dir)
+{
+	memset(s, 0, sizeof(*s));
+	snprintf(s->dir, sizeof(s->dir), "%s", dir);
+	mkdir(dir, 0755);
+	char p[1200];
+	const char* subs[] = { "articles", "img", "hl" };
+	for (int i = 0; i < 3; i++) {
+		snprintf(p, sizeof(p), "%s/%s", dir, subs[i]);
+		mkdir(p, 0755);
+	}
+	snprintf(p, sizeof(p), "%s/library.json", dir);
+	char* txt = read_file(p, NULL);
+	if (!txt) return 0;
+	jval* root = json_parse(txt);
+	free(txt);
+	if (!root) return -1;
+	const char* ls = json_str(root, "last_sync", NULL);
+	if (ls) s->last_sync = strdup(ls);
+	const char* sv = json_str(root, "server_version", NULL);
+	if (sv) s->server_version = strdup(sv);
+	s->server_oauth = json_bool(root, "server_oauth", false);
+	s->shuffle_seed = (long) json_num(root, "shuffle_seed", 0);
+	s->shuffle_day  = (int) json_num(root, "shuffle_day", 0);
+	snprintf(s->sync_since, sizeof(s->sync_since), "%s", json_str(root, "sync_since", ""));
+	snprintf(s->rule_key, sizeof(s->rule_key), "%s", json_str(root, "rule_key", ""));
+	s->full_sync_at = (long) json_num(root, "full_sync_at", 0);
+	s->last_sync_at = (long) json_num(root, "last_sync_at", 0);
+	s->incremental  = (int) json_num(root, "incremental", 0);
+	jval* items     = json_get(root, "items");
+	for (jval* j = items ? items->child : NULL; j; j = j->next) {
+		const char* id = json_str(j, "id", NULL);
+		if (!id) continue;
+		rk_item* it = store_add(s, id);
+		if (!it) break;
+		item_set_str(&it->title, json_str(j, "title", ""));
+		item_set_str(&it->site, json_str(j, "site", ""));
+		item_set_str(&it->url, json_str(j, "url", ""));
+		snprintf(it->updated, sizeof(it->updated), "%s", json_str(j, "updated", ""));
+		snprintf(it->created, sizeof(it->created), "%s", json_str(j, "created", ""));
+		it->word_count       = (int) json_num(j, "word_count", 0);
+		it->server_progress  = (int) json_num(j, "server_progress", 0);
+		it->server_marked    = json_bool(j, "server_marked", false);
+		it->has_article      = json_bool(j, "has_article", true);
+		it->progress         = (int) json_num(j, "progress", 0);
+		it->pos              = json_num(j, "pos", 0);
+		it->dirty            = json_bool(j, "dirty", false);
+		it->want_archive     = json_bool(j, "want_archive", false);
+		it->want_mark        = json_bool(j, "want_mark", false);
+		it->mark_value       = json_bool(j, "mark_value", false);
+		it->changed_at       = (time_t) json_num(j, "changed_at", 0);
+		it->downloaded       = json_bool(j, "downloaded", false);
+		it->downloaded_words = (int) json_num(j, "downloaded_words", it->word_count);
+		it->pinned           = json_bool(j, "pinned", false);
+		it->excluded         = json_bool(j, "excluded", false);
+		it->in_rule          = json_bool(j, "in_rule", true);
+		it->in_collection    = json_bool(j, "in_collection", false);
+		it->bytes            = (size_t) json_num(j, "bytes", 0);
+		const char* al       = json_str(j, "add_labels", NULL);
+		const char* dl       = json_str(j, "del_labels", NULL);
+		if (al && *al) it->add_labels = strdup(al);
+		if (dl && *dl) it->del_labels = strdup(dl);
+		jval* labs = json_get(j, "labels");
+		for (jval* l = labs ? labs->child : NULL; l && it->nlabels < RK_MAX_LABELS; l = l->next)
+			if (l->type == J_STR) it->labels[it->nlabels++] = strdup(l->str);
+	}
+	json_free(root);
+	return 0;
+}
+
+#define JB(b) ((b) ? "true" : "false")
+
+int store_save(rk_store* s)
+{
+	sbuf b;
+	sb_init(&b);
+	sb_puts(&b, "{\"version\":2,\"last_sync\":");
+	if (s->last_sync) sb_json_str(&b, s->last_sync);
+	else sb_puts(&b, "null");
+	sb_puts(&b, ",\"server_version\":");
+	sb_json_str(&b, s->server_version ? s->server_version : "");
+	sb_printf(&b, ",\"server_oauth\":%s,\"shuffle_seed\":%ld,\"shuffle_day\":%d", JB(s->server_oauth), s->shuffle_seed,
+	          s->shuffle_day);
+	sb_puts(&b, ",\"sync_since\":");
+	sb_json_str(&b, s->sync_since);
+	sb_puts(&b, ",\"rule_key\":");
+	sb_json_str(&b, s->rule_key);
+	sb_printf(&b, ",\"full_sync_at\":%ld,\"last_sync_at\":%ld,\"incremental\":%d,\"items\":[\n", s->full_sync_at,
+	          s->last_sync_at, s->incremental);
+	for (size_t i = 0; i < s->count; i++) {
+		rk_item* it = &s->items[i];
+		sb_puts(&b, i ? ",\n{" : "{");
+		sb_puts(&b, "\"id\":"); sb_json_str(&b, it->id);
+		sb_puts(&b, ",\"title\":"); sb_json_str(&b, it->title);
+		sb_puts(&b, ",\"site\":"); sb_json_str(&b, it->site);
+		sb_puts(&b, ",\"url\":"); sb_json_str(&b, it->url);
+		sb_puts(&b, ",\"updated\":"); sb_json_str(&b, it->updated);
+		sb_puts(&b, ",\"created\":"); sb_json_str(&b, it->created);
+		sb_printf(&b, ",\"word_count\":%d,\"server_progress\":%d,\"server_marked\":%s,\"has_article\":%s",
+		          it->word_count, it->server_progress, JB(it->server_marked), JB(it->has_article));
+		sb_puts(&b, ",\"labels\":[");
+		for (int l = 0; l < it->nlabels; l++) {
+			if (l) sb_putc(&b, ',');
+			sb_json_str(&b, it->labels[l]);
+		}
+		sb_putc(&b, ']');
+		sb_printf(&b, ",\"progress\":%d,\"pos\":%.6f,\"dirty\":%s,\"want_archive\":%s,\"want_mark\":%s,\"mark_value\":%s",
+		          it->progress, it->pos, JB(it->dirty), JB(it->want_archive), JB(it->want_mark), JB(it->mark_value));
+		sb_printf(&b, ",\"changed_at\":%ld,\"downloaded\":%s,\"downloaded_words\":%d,\"pinned\":%s,\"excluded\":%s,\"in_rule\":%s,\"bytes\":%zu",
+		          (long) it->changed_at, JB(it->downloaded), it->downloaded_words, JB(it->pinned), JB(it->excluded),
+		          JB(it->in_rule), it->bytes);
+		sb_printf(&b, ",\"in_collection\":%s", JB(it->in_collection));
+		sb_puts(&b, ",\"add_labels\":"); sb_json_str(&b, it->add_labels ? it->add_labels : "");
+		sb_puts(&b, ",\"del_labels\":"); sb_json_str(&b, it->del_labels ? it->del_labels : "");
+		sb_putc(&b, '}');
+	}
+	sb_puts(&b, "\n]}\n");
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/library.json", s->dir);
+	int rc = write_file_atomic(p, b.s, b.len);
+	sb_free(&b);
+	return rc;
+}
+
+void store_close(rk_store* s)
+{
+	for (size_t i = 0; i < s->count; i++) item_free(&s->items[i]);
+	free(s->items);
+	free(s->last_sync);
+	free(s->server_version);
+	memset(s, 0, sizeof(*s));
+}
+
+void store_set_progress(rk_store* s, rk_item* it, double pos, int progress)
+{
+	(void) s;
+	if (pos < 0) pos = 0;
+	if (pos > 1) pos = 1;
+	it->pos = pos;
+	if (progress == it->progress) return;
+	it->progress   = progress;
+	it->dirty      = true;
+	it->changed_at = time(NULL);
+}
+
+void store_mark_archive(rk_store* s, rk_item* it)
+{
+	(void) s;
+	it->want_archive = true;
+	it->changed_at   = time(NULL);
+}
+
+void store_set_favourite(rk_store* s, rk_item* it, bool fav)
+{
+	(void) s;
+	it->want_mark  = fav != it->server_marked;
+	it->mark_value = fav;
+}
+
+/* comma-list helpers */
+static bool list_has(const char* list, const char* v)
+{
+	if (!list) return false;
+	size_t n = strlen(v);
+	for (const char* p = list; *p;) {
+		const char* e = strchr(p, ',');
+		size_t      l = e ? (size_t) (e - p) : strlen(p);
+		if (l == n && !strncmp(p, v, n)) return true;
+		if (!e) break;
+		p = e + 1;
+	}
+	return false;
+}
+
+static void list_del(char** list, const char* v)
+{
+	if (!*list) return;
+	sbuf   b;
+	sb_init(&b);
+	size_t n = strlen(v);
+	for (const char* p = *list; *p;) {
+		const char* e = strchr(p, ',');
+		size_t      l = e ? (size_t) (e - p) : strlen(p);
+		if (!(l == n && !strncmp(p, v, n)) && l) {
+			if (b.len) sb_putc(&b, ',');
+			sb_putn(&b, p, l);
+		}
+		if (!e) break;
+		p = e + 1;
+	}
+	free(*list);
+	*list = b.s ? b.s : strdup("");
+}
+
+static void list_add(char** list, const char* v)
+{
+	if (list_has(*list, v)) return;
+	sbuf b;
+	sb_init(&b);
+	if (*list && **list) { sb_puts(&b, *list); sb_putc(&b, ','); }
+	sb_puts(&b, v);
+	free(*list);
+	*list = b.s;
+}
+
+void store_change_label(rk_store* s, rk_item* it, const char* label, bool add)
+{
+	(void) s;
+	if (!label || !*label || strchr(label, ',')) return;
+	if (add) {
+		list_del(&it->del_labels, label);
+		if (!item_has_label(it, label)) {
+			list_add(&it->add_labels, label);
+			if (it->nlabels < RK_MAX_LABELS) it->labels[it->nlabels++] = strdup(label);
+		}
+	} else {
+		list_del(&it->add_labels, label);
+		for (int i = 0; i < it->nlabels; i++) {
+			if (strcmp(it->labels[i], label)) continue;
+			free(it->labels[i]);
+			memmove(&it->labels[i], &it->labels[i + 1], (size_t) (it->nlabels - i - 1) * sizeof(char*));
+			it->nlabels--;
+			list_add(&it->del_labels, label);
+			break;
+		}
+	}
+}
+
+/* ---- highlights ---- */
+
+rk_highlight* hl_add(rk_highlights* h)
+{
+	if (h->n == h->cap) {
+		h->cap = h->cap ? h->cap * 2 : 8;
+		rk_highlight* n = realloc(h->v, h->cap * sizeof(*n));
+		if (!n) abort();
+		h->v = n;
+	}
+	rk_highlight* x = &h->v[h->n++];
+	memset(x, 0, sizeof(*x));
+	snprintf(x->color, sizeof(x->color), "yellow");
+	x->created = time(NULL);
+	return x;
+}
+
+void hl_free(rk_highlights* h)
+{
+	for (size_t i = 0; i < h->n; i++) {
+		free(h->v[i].text);
+		free(h->v[i].note);
+	}
+	free(h->v);
+	memset(h, 0, sizeof(*h));
+}
+
+int hl_load(const rk_store* s, const char* id, rk_highlights* out)
+{
+	memset(out, 0, sizeof(*out));
+	char p[1200];
+	store_hl_path(s, id, p, sizeof(p));
+	char* txt = read_file(p, NULL);
+	if (!txt) return 0;
+	jval* root = json_parse(txt);
+	free(txt);
+	for (jval* j = root ? root->child : NULL; j; j = j->next) {
+		rk_highlight* h = hl_add(out);
+		snprintf(h->id, sizeof(h->id), "%s", json_str(j, "id", ""));
+		snprintf(h->start_sel, sizeof(h->start_sel), "%s", json_str(j, "start_selector", ""));
+		snprintf(h->end_sel, sizeof(h->end_sel), "%s", json_str(j, "end_selector", ""));
+		h->start_off = (int) json_num(j, "start_offset", 0);
+		h->end_off   = (int) json_num(j, "end_offset", 0);
+		snprintf(h->color, sizeof(h->color), "%s", json_str(j, "color", "yellow"));
+		h->text    = strdup(json_str(j, "text", ""));
+		const char* note = json_str(j, "note", "");
+		h->note    = *note ? strdup(note) : NULL;
+		h->dirty   = json_bool(j, "dirty", false);
+		h->deleted = json_bool(j, "deleted", false);
+		h->created = (time_t) json_num(j, "created", 0);
+	}
+	json_free(root);
+	return 0;
+}
+
+int hl_save(const rk_store* s, const char* id, const rk_highlights* h)
+{
+	sbuf b;
+	sb_init(&b);
+	sb_puts(&b, "[");
+	for (size_t i = 0; i < h->n; i++) {
+		const rk_highlight* x = &h->v[i];
+		sb_puts(&b, i ? ",\n{" : "\n{");
+		sb_puts(&b, "\"id\":"); sb_json_str(&b, x->id);
+		sb_puts(&b, ",\"start_selector\":"); sb_json_str(&b, x->start_sel);
+		sb_printf(&b, ",\"start_offset\":%d", x->start_off);
+		sb_puts(&b, ",\"end_selector\":"); sb_json_str(&b, x->end_sel);
+		sb_printf(&b, ",\"end_offset\":%d", x->end_off);
+		sb_puts(&b, ",\"color\":"); sb_json_str(&b, x->color);
+		sb_puts(&b, ",\"text\":"); sb_json_str(&b, x->text ? x->text : "");
+		sb_puts(&b, ",\"note\":"); sb_json_str(&b, x->note ? x->note : "");
+		sb_printf(&b, ",\"dirty\":%s,\"deleted\":%s,\"created\":%ld}", JB(x->dirty), JB(x->deleted), (long) x->created);
+	}
+	sb_puts(&b, "\n]\n");
+	char p[1200];
+	store_hl_path(s, id, p, sizeof(p));
+	int rc = write_file_atomic(p, b.s, b.len);
+	sb_free(&b);
+	return rc;
+}
+
+bool hl_any_pending(const rk_store* s, const char* id)
+{
+	rk_highlights h;
+	hl_load(s, id, &h);
+	bool any = false;
+	for (size_t i = 0; i < h.n; i++) any |= h.v[i].dirty || h.v[i].deleted;
+	hl_free(&h);
+	return any;
+}
