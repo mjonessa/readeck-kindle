@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -32,6 +33,7 @@ static bool          swap_xy, mirror_x, mirror_y;
 static int           nat_w = 1264, nat_h = 1680, rot;
 static bool          keys_swapped;
 static FILE*         power;
+static pid_t         power_pid = -1;
 static int           extra_fd = -1;
 static FILE*         script;
 
@@ -45,6 +47,43 @@ static long now_ms(void)
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* lipc-wait-event -m runs until killed, so pclose() on it blocks until the next power event:
+ * quitting (Exit, SIGTERM) used to hang there and leave the stock UI paused. Keep its pid. */
+static FILE* power_open(void)
+{
+	int fds[2];
+	if (pipe(fds)) return NULL;
+	pid_t pid = fork();
+	if (pid < 0) { close(fds[0]); close(fds[1]); return NULL; }
+	if (pid == 0) {
+		dup2(fds[1], STDOUT_FILENO);
+		close(fds[0]);
+		close(fds[1]);
+		int nul = open("/dev/null", O_WRONLY);
+		if (nul >= 0) dup2(nul, STDERR_FILENO);
+		for (int fd = 3; fd < 256; fd++) close(fd); /* don't hold our input devices or the framebuffer */
+		execlp("lipc-wait-event", "lipc-wait-event", "-m", "com.lab126.powerd", "goingToScreenSaver,outOfScreenSaver",
+		       (char*) NULL);
+		_exit(127);
+	}
+	close(fds[1]);
+	fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	FILE* f = fdopen(fds[0], "r");
+	if (!f) { close(fds[0]); kill(pid, SIGTERM); waitpid(pid, NULL, 0); return NULL; }
+	power_pid = pid;
+	return f;
+}
+
+static void power_close(void)
+{
+	if (!power) return;
+	if (power_pid > 0) kill(power_pid, SIGTERM);
+	fclose(power);
+	if (power_pid > 0) waitpid(power_pid, NULL, 0);
+	power     = NULL;
+	power_pid = -1;
 }
 
 bool input_scripted(void) { return script != NULL; }
@@ -104,7 +143,7 @@ int input_open(void)
 	swap_xy  = st.touch_swap_axes;
 	mirror_x = st.touch_mirror_x;
 	mirror_y = st.touch_mirror_y;
-	power    = popen("lipc-wait-event -m com.lab126.powerd goingToScreenSaver,outOfScreenSaver 2>/dev/null", "r");
+	power    = power_open();
 	return 0;
 }
 
@@ -115,7 +154,7 @@ void input_close(void)
 		close(pfd[i].fd);
 	}
 	ndev = 0;
-	if (power) { pclose(power); power = NULL; }
+	power_close();
 	if (script) { fclose(script); script = NULL; }
 }
 
@@ -224,7 +263,7 @@ in_event input_wait(int timeout_ms)
 			if (!(pfd[i].revents & POLLIN)) continue;
 			if (power && pfd[i].fd == fileno(power)) {
 				char line[256];
-				if (!fgets(line, sizeof(line), power)) { pclose(power); power = NULL; continue; }
+				if (!fgets(line, sizeof(line), power)) { power_close(); continue; }
 				ev.kind = strstr(line, "goingToScreenSaver") ? IN_SLEEP : IN_WAKE;
 				return ev;
 			}
