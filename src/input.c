@@ -49,6 +49,25 @@ static long now_ms(void)
 
 bool input_scripted(void) { return script != NULL; }
 
+static bool has_key(int fd, int code)
+{
+	unsigned long bits[KEY_MAX / (8 * sizeof(long)) + 1];
+	memset(bits, 0, sizeof(bits));
+	if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(bits)), bits) < 0) return false;
+	return (bits[code / (8 * sizeof(long))] >> (code % (8 * sizeof(long)))) & 1;
+}
+
+/* Devices we read and grab: the touchscreen, and anything with page keys. Never a device with
+ * KEY_POWER: grabbing it hides the power button from powerd, so the Kindle can't sleep
+ * (on the Oasis 3 that's snvs-powerkey and max77796-key). Sleep/wake reach us over lipc instead. */
+static bool wanted(const FBInkInputDevice* d)
+{
+	if (has_key(d->fd, KEY_POWER)) return false;
+	if (d->type & INPUT_TOUCHSCREEN) return true;
+	return has_key(d->fd, KEY_PG_BACK_A) || has_key(d->fd, KEY_PG_FWD_A) || has_key(d->fd, KEY_PG_BACK_B) ||
+	       has_key(d->fd, KEY_PG_FWD_B);
+}
+
 int input_open(void)
 {
 	const char* sp = getenv("RK_SCRIPT");
@@ -60,7 +79,7 @@ int input_open(void)
 	FBInkInputDevice* dev = fbink_input_scan(INPUT_TOUCHSCREEN | INPUT_PAGINATION_BUTTONS | INPUT_KEY, 0, 0, &n);
 	ndev                  = 0;
 	for (size_t i = 0; dev && i < n; i++) {
-		if (!dev[i].matched || dev[i].fd < 0 || ndev >= MAX_DEV) {
+		if (!dev[i].matched || dev[i].fd < 0 || ndev >= MAX_DEV || !wanted(&dev[i])) {
 			if (dev[i].fd >= 0) close(dev[i].fd);
 			continue;
 		}
