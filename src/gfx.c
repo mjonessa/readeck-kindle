@@ -1,3 +1,4 @@
+#define _GNU_SOURCE /* RTLD_DEFAULT; older glibc (Kindle toolchain) only exposes it with this */
 #include "gfx.h"
 
 #include <fbink.h>

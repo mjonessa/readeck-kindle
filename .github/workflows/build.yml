@@ -10,7 +10,7 @@ jobs:
           pip install pillow
           make test
           make ui-test
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: screenshots
           path: build/shots/*.png
@@ -26,7 +26,7 @@ jobs:
           dirname "$GCC" >> "$GITHUB_PATH"
       - name: Build + package
         run: make dist
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v6
         with:
           name: readeck-kindle
           path: dist/readeck-kindle.zip
