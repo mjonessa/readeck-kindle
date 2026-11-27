@@ -4,13 +4,13 @@ jobs:
   kindle:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Host tests
         run: |
           pip install pillow
           make test
           make ui-test
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: screenshots
           path: build/shots/*.png
@@ -18,12 +18,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download -R koreader/koxtoolchain -p 'kindlehf.tar.gz' -D /tmp
-          mkdir -p ~/x-tools && tar -xzf /tmp/kindlehf.tar.gz -C ~/x-tools
-          echo "$HOME/x-tools/arm-kindlehf-linux-gnueabihf/bin" >> "$GITHUB_PATH"
+          # pinned so a new koxtoolchain release can't change the asset name or layout under us
+          gh release download 2026.08 -R koreader/koxtoolchain -p 'kindlehf.tar.zst' -D /tmp
+          mkdir -p ~/x-tools && tar --zstd -xf /tmp/kindlehf.tar.zst -C ~/x-tools
+          GCC="$(find ~/x-tools ! -type d -name 'arm-kindlehf-linux-gnueabihf-gcc' | head -1)"
+          [ -n "$GCC" ] || { echo "kindlehf gcc not found in the archive"; exit 1; }
+          dirname "$GCC" >> "$GITHUB_PATH"
       - name: Build + package
         run: make dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: readeck-kindle
           path: dist/readeck-kindle.zip
