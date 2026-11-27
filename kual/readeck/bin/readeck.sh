@@ -2,7 +2,9 @@
 # Launch Readeck full-screen: pause the stock UI, run, then hand the screen back.
 #
 # framework_mode (config.ini):
-#   pause (default) - SIGSTOP the Java framework (cvm) while we run. Fast to return.
+#   pause (default) - SIGSTOP the window manager (awesome) while we run, as KOReader does on FW 5.x.
+#                     The framework (cvm) keeps running: powerd asks it (com.lab126.kaf frameworkStarted)
+#                     before it will sleep, so a SIGSTOPped cvm means the power button is ignored.
 #   stop            - stop lab126_gui entirely and restart it on exit. Slower, most robust.
 #   none            - leave it alone (debugging only: the stock UI will fight over the screen).
 
@@ -21,8 +23,14 @@ run() {
 	echo "--- $(date) mode=$MODE" >"$LOG"
 	sleep 1 # let KUAL close its menu
 	lipc-set-prop com.lab126.pillow disableEnablePillow disable 2>/dev/null
+	# FW 5.16+: the clock/battery bar is its own upstart job and keeps drawing over us otherwise
+	# (KOReader does the same; verified on FW 5.17.1)
+	SB=
+	if [ -f /etc/upstart/statusbar.conf ] && status statusbar 2>/dev/null | grep -q running; then
+		stop statusbar >/dev/null 2>&1 && SB=1
+	fi
 	case "$MODE" in
-		pause) killall -STOP cvm 2>/dev/null ;;
+		pause) killall -STOP awesome 2>/dev/null ;;
 		stop) stop lab126_gui >/dev/null 2>&1; sleep 2 ;;
 	esac
 
@@ -30,9 +38,10 @@ run() {
 	echo "exit code $?" >>"$LOG"
 
 	case "$MODE" in
-		pause) killall -CONT cvm 2>/dev/null ;;
+		pause) killall -CONT awesome 2>/dev/null ;;
 		stop) start lab126_gui >/dev/null 2>&1 ;;
 	esac
+	[ -n "$SB" ] && start statusbar >/dev/null 2>&1
 	lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null
 	if [ -f "$TMPD/exit-home" ]; then
 		lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null

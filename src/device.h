@@ -21,6 +21,7 @@ int  dev_ip(char* out, size_t n);    /* wlan0 IPv4, 0 on success */
 void dev_firewall(int port, bool open);
 int  dev_rtc_wake_in(int seconds);   /* schedule a wake from suspend */
 void dev_prevent_sleep(bool prevent);
+void dev_poke_idle(bool force);    /* reset powerd's idle timer (at most once a minute unless forced) */
 int  dev_model(char* out, size_t n); /* human-readable, best effort */
 
 #endif

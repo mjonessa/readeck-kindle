@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* Off-device behaviour for tests: RK_FAKE_DEVICE=1 reports a plausible Kindle state */
@@ -151,6 +152,19 @@ int dev_rtc_wake_in(int seconds)
 	if (!dev_is_kindle()) return -1;
 	lipc_set_int("com.lab126.powerd", "rtcWakeup", seconds);
 	return 0;
+}
+
+/* powerd's idle timer only counts input the stock UI sees, and we grab the touchscreen and page
+ * keys, so without this the Kindle falls asleep mid-article. KOReader does the same
+ * (touchScreenSaverTimeout; the value is irrelevant). Backgrounded so a page turn never waits on it. */
+void dev_poke_idle(bool force)
+{
+	static long last = -1000;
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	if (!force && ts.tv_sec - last < 60) return;
+	last = ts.tv_sec;
+	if (dev_is_kindle() && system("lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 >/dev/null 2>&1 &")) {}
 }
 
 void dev_prevent_sleep(bool prevent)

@@ -364,9 +364,12 @@ int main(int argc, char** argv)
 	               (long) time(NULL) - A.st.last_sync_at >= (long) A.cfg.sync_open_after_min * 60L;
 	if (A.screen == SCR_LIBRARY && A.cfg.sync_on_start && overdue && !getenv("RK_NO_SYNC")) app_sync(true);
 
+	dev_poke_idle(true);
 	while (A.running && !g_quit) {
 		int      timeout = A.screen == SCR_SERVER ? 1000 : -1;
 		in_event ev      = input_wait(timeout);
+		if (ev.kind >= IN_TAP && ev.kind <= IN_KEY_BACK) dev_poke_idle(false);
+		else if (ev.kind == IN_WAKE) dev_poke_idle(true);
 		handle(&ev);
 	}
 
