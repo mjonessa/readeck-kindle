@@ -246,6 +246,7 @@ void ss_action(const hit* h)
 /* ------------------------------------------------------------ device settings */
 
 static char dv_msg[300];
+static bool update_ready; /* an update is unpacked: the button becomes Relaunch */
 
 static void storage(size_t* text, size_t* img)
 {
@@ -324,7 +325,8 @@ void dv_draw(void)
 	gfx_text(x, y, w - S(200), "Readeck for Kindle " VERSION, 0, S(15), AL_LEFT);
 	gfx_text(x, y + S(24), w - S(200), A.cfg.update_repo[0] ? "Checks the project's GitHub releases" : "Set update_repo in config.ini to enable updates",
 	         TX_ITALIC, S(13), AL_LEFT);
-	ui_button(x + w - S(190), y, S(190), bh, "Check for update", BTN_OUTLINE, S(14), A_DV_UPDATE, 0);
+	if (update_ready) ui_button(x + w - S(190), y, S(190), bh, "Relaunch", BTN_SELECTED, S(14), A_DV_RELAUNCH, 0);
+	else ui_button(x + w - S(190), y, S(190), bh, "Check for update", BTN_OUTLINE, S(14), A_DV_UPDATE, 0);
 	y += bh + S(14);
 	ui_button(x, y, S(160), bh, "Show log", BTN_THIN, S(14), A_DV_LOG, 0);
 	if (dv_msg[0]) gfx_text_box(x, G.H - S(70), w, S(60), dv_msg, TX_ITALIC, S(13), false, false);
@@ -394,7 +396,8 @@ static void check_update(void)
 	         " && cp -r readeck/. '%s/' && cd / && rm -rf \"$S\" '%s' >/dev/null 2>&1",
 	         A.tmp, zip, A.cfg.base_dir, zip);
 	int rc = system(cmd);
-	snprintf(dv_msg, sizeof(dv_msg), rc ? "Couldn't unpack the update." : "Installed %s. Exit and reopen Readeck to use it.", tag);
+	snprintf(dv_msg, sizeof(dv_msg), rc ? "Couldn't unpack the update." : "Installed %s. Tap Relaunch to start it.", tag);
+	update_ready = rc == 0;
 	json_free(v);
 }
 
@@ -429,6 +432,17 @@ void dv_action(const hit* h)
 	case A_DV_EXIT: A.cfg.exit_to_home = h->arg == 0; break;
 	case A_DV_WIFI: A.cfg.wifi_off_after_sync = !A.cfg.wifi_off_after_sync; break;
 	case A_DV_UPDATE: check_update(); break;
+	case A_DV_RELAUNCH: {
+		/* readeck.sh swaps in the staged files after we exit; this flag tells it to start us again
+		 * straight away instead of handing the screen back to the Kindle */
+		char p[1200];
+		snprintf(p, sizeof(p), "%s/relaunch", A.tmp);
+		FILE* f = fopen(p, "w");
+		if (f) fclose(f);
+		app_status("Restarting Readeck\xE2\x80\xA6");
+		A.running = false;
+		return;
+	}
 	case A_DV_LOG: A.prev_screen = SCR_DEVICE; A.screen = SCR_LOG; app_redraw(true); return;
 	}
 	app_save_settings();
