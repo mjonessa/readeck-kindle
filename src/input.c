@@ -290,7 +290,11 @@ in_event input_wait(int timeout_ms)
 				if (e->type == EV_KEY && e->value == 1 && pfd[i].fd != touch_fd) {
 					bool fwd  = e->code == KEY_PG_FWD_A || e->code == KEY_PG_FWD_B || e->code == KEY_PAGEDOWN;
 					bool back = e->code == KEY_PG_BACK_A || e->code == KEY_PG_BACK_B || e->code == KEY_PAGEUP;
-					if (keys_swapped) { bool t = fwd; fwd = back; back = t; }
+					/* the setting is for portrait. Turned a quarter counter-clockwise (the Oasis 3's landscape)
+					 * or upside down, the grip buttons end up in reverse order (the upper one lands on the
+					 * right), so flip them; a clockwise turn keeps them in order. */
+					bool flip = keys_swapped != (rot == 2 || rot == 3);
+					if (flip) { bool t = fwd; fwd = back; back = t; }
 					if (fwd) ev.kind = IN_KEY_FWD;
 					else if (back) ev.kind = IN_KEY_BACK;
 				} else if (e->type == EV_ABS) {

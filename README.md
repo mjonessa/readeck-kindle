@@ -73,6 +73,7 @@ A native [Readeck](https://readeck.org) client for jailbroken Kindles, built for
 1. Build it (see below) or take `readeck-kindle.zip` from CI.
 2. Unzip into `/mnt/us/extensions/` over USB, so you have `extensions/readeck/`.
 3. KUAL → Readeck → **Open Readeck**. The first launch opens the Server screen.
+4. Optional: KUAL → Readeck → **Add to library** puts a "Readeck" item in the Kindle library, so you can open the app without going through KUAL. It's a scriptlet (`documents/Readeck.sh`), so it needs the jailbreak hotfix's scriptlet support. **Remove from library** takes it away again.
 
 `config.ini` is optional: see `config.ini.example`. Settings changed in the app are kept in `data/settings.json` and win over `config.ini`. The token lives in `data/token` (mode 0600).
 
