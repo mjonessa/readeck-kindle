@@ -65,7 +65,7 @@ A native [Readeck](https://readeck.org) client for jailbroken Kindles, built for
   - background sync while the Kindle sleeps (experimental);
   - Wi-Fi off after a sync;
   - where Exit takes you;
-  - in-app updates from GitHub releases (set `update_repo`).
+  - in-app updates from GitHub releases (release builds check the repo they were built from; `update_repo` in config.ini overrides it).
 - **Errors** are shown on screen in plain words, with Retry, Details (the log) and Dismiss.
 
 ## Install
@@ -89,6 +89,7 @@ make host      # desktop build of everything
 ```
 
 `.github/workflows/build.yml` runs the tests and builds the zip on GitHub Actions.
+Pushing a `v*` tag (e.g. `git tag v0.4.0 && git push --tags`) also publishes a GitHub release with the zip, which **Device settings → Check for update** installs.
 
 ### How the host tests work
 

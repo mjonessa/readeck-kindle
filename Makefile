@@ -18,6 +18,8 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Wno-format-truncation
 # GCC-only; Apple clang (macOS 'gcc') warns on it
 CFLAGS += $(shell gcc -Werror -Wno-stringop-truncation -E -x c /dev/null >/dev/null 2>&1 && echo -Wno-stringop-truncation)
 KINDLE_EXTRA := -Wno-stringop-truncation
+# Release builds (CI): RK_VERSION=0.4.0 RK_UPDATE_REPO=owner/repo make dist. Unset -> "dev", no default update source.
+CFLAGS += $(if $(RK_VERSION),-DRK_VERSION='"$(RK_VERSION)"') $(if $(RK_UPDATE_REPO),-DRK_UPDATE_REPO='"$(RK_UPDATE_REPO)"')
 KINDLE_CFLAGS := -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb
 SAN := -fsanitize=address,undefined
 

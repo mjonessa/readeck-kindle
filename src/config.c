@@ -15,6 +15,9 @@ void config_defaults(rk_config* c, const char* base)
 {
 	memset(c, 0, sizeof(*c));
 	snprintf(c->curl, sizeof(c->curl), "curl");
+#ifdef RK_UPDATE_REPO
+	snprintf(c->update_repo, sizeof(c->update_repo), "%s", RK_UPDATE_REPO); /* set by CI: the repo it built from */
+#endif
 	snprintf(c->base_dir, sizeof(c->base_dir), "%s", base);
 	snprintf(c->data_dir, sizeof(c->data_dir), "%s/data", base);
 	snprintf(c->fonts_dir, sizeof(c->fonts_dir), "%s/fonts", base);

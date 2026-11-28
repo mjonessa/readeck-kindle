@@ -34,7 +34,7 @@
 # Device
 # wifi_off_after_sync = true
 # exit_to_home = true
-# update_repo = owner/repo   # GitHub repo whose releases carry readeck-kindle.zip
+# update_repo = owner/repo   # GitHub repo whose releases carry readeck-kindle.zip (release builds default to their own)
 # dpi = 300
 
 # How the stock UI is paused while Readeck runs: pause (default) | stop | none

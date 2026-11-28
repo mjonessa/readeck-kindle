@@ -36,6 +36,10 @@ run() {
 
 	"$BASE/bin/readeck" "$BASE" >>"$LOG" 2>&1
 	echo "exit code $?" >>"$LOG"
+	# an in-app update stages the binary as readeck.new (it can't overwrite itself while running)
+	if [ -s "$BASE/bin/readeck.new" ]; then
+		mv -f "$BASE/bin/readeck.new" "$BASE/bin/readeck" && chmod +x "$BASE/bin/readeck" && echo "updated the app" >>"$LOG"
+	fi
 
 	case "$MODE" in
 		pause) killall -CONT awesome 2>/dev/null ;;
@@ -65,3 +69,6 @@ if [ "$1" != "--fg" ]; then
 	exit 0
 fi
 run
+# ...and this script as readeck.sh.new: swap it in last, with exec, so sh never reads the new file
+# mid-run
+if [ -s "$BASE/bin/readeck.sh.new" ]; then exec mv -f "$BASE/bin/readeck.sh.new" "$BASE/bin/readeck.sh"; fi

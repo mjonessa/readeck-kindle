@@ -10,7 +10,11 @@
 #include <time.h>
 #include <unistd.h>
 
-#define VERSION "0.2.0"
+#ifdef RK_VERSION
+#define VERSION RK_VERSION /* release builds: the tag without its leading v */
+#else
+#define VERSION "dev"
+#endif
 
 /* ------------------------------------------------------------ sync settings */
 
@@ -377,9 +381,18 @@ static void check_update(void)
 		return;
 	}
 	http_resp_free(&r);
-	/* the zip contains readeck/...; unpack next to the extension, keeping data/ and config.ini */
-	char cmd[1600];
-	snprintf(cmd, sizeof(cmd), "cd '%s/..' && unzip -o -q '%s' -x 'readeck/data/*' 'readeck/config.ini' >/dev/null 2>&1", A.cfg.base_dir, zip);
+	/* The zip contains readeck/...: unpack it to a staging dir (keeping data/ and config.ini out),
+	 * copy it over the extension, but stage the running binary and launcher as *.new: overwriting a
+	 * running executable fails (ETXTBSY) and a shell reads its script as it goes. readeck.sh swaps
+	 * them in after we exit. */
+	char cmd[3000];
+	snprintf(cmd, sizeof(cmd),
+	         "S='%s/upd'; rm -rf \"$S\" && mkdir -p \"$S\" && cd \"$S\""
+	         " && unzip -q '%s' -x 'readeck/data/*' 'readeck/config.ini'"
+	         " && [ -s readeck/bin/readeck ] && [ -s readeck/bin/readeck.sh ]"
+	         " && mv readeck/bin/readeck readeck/bin/readeck.new && mv readeck/bin/readeck.sh readeck/bin/readeck.sh.new"
+	         " && cp -r readeck/. '%s/' && cd / && rm -rf \"$S\" '%s' >/dev/null 2>&1",
+	         A.tmp, zip, A.cfg.base_dir, zip);
 	int rc = system(cmd);
 	snprintf(dv_msg, sizeof(dv_msg), rc ? "Couldn't unpack the update." : "Installed %s. Exit and reopen Readeck to use it.", tag);
 	json_free(v);

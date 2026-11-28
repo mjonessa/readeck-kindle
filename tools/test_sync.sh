@@ -110,7 +110,8 @@ run >/dev/null
 run | grep -q "highlights=1" || fail "highlight push"
 curl -s "localhost:$PORT/_state" | grep -q '"start_selector": "section/p\[2\]"' || fail "server has highlight"
 curl -s -XPOST "localhost:$PORT/_annotate" -d '{"bm109":{"id":"web1","start_selector":"section/p","start_offset":0,"end_selector":"section/p","end_offset":5,"color":"blue","text":"From web"}}' >/dev/null
-curl -s -XPOST "localhost:$PORT/_set" -d '{"bm109":{"updated":"2026-11-28T00:00:00Z"}}' >/dev/null
+# timestamps below are far in the future on purpose: they must stay newer than the last sync, whatever today is
+curl -s -XPOST "localhost:$PORT/_set" -d '{"bm109":{"updated":"2099-01-01T00:00:00Z"}}' >/dev/null
 run >/dev/null
 "$CLI" "$T" hls bm109 | grep -q "web1 section/p 0-5 blue" || fail "highlight pull: $("$CLI" "$T" hls bm109)"
 "$CLI" "$T" hldel bm110 an1
@@ -129,7 +130,7 @@ rule_count = 50"
 run >/dev/null                       # full pull (rule changed)
 L0=$(curl -s "localhost:$PORT/_stats" | python3 -c "import json,sys;print(json.load(sys.stdin)['list_calls'])")
 curl -s -XPOST "localhost:$PORT/_set" -d '{"bm100":{"read_progress":60},"bm099":null,"bm098":{"is_archived":true}}' >/dev/null
-curl -s -XPOST "localhost:$PORT/_set" -d '{"bm300":{"id":"bm300","title":"Brand new","site_name":"x","url":"u","created":"2027-01-01T00:00:00Z","read_progress":0,"is_archived":false,"is_marked":false,"labels":[],"has_article":true,"state":0,"word_count":900}}' >/dev/null
+curl -s -XPOST "localhost:$PORT/_set" -d '{"bm300":{"id":"bm300","title":"Brand new","site_name":"x","url":"u","created":"2099-01-01T00:00:00Z","read_progress":0,"is_archived":false,"is_marked":false,"labels":[],"has_article":true,"state":0,"word_count":900}}' >/dev/null
 run | grep -q "rc=0" || fail "incremental run"
 L1=$(curl -s "localhost:$PORT/_stats" | python3 -c "import json,sys;print(json.load(sys.stdin)['list_calls'])")
 [ "$L0" = "$L1" ] || fail "incremental sync still listed everything ($L0 -> $L1)"
