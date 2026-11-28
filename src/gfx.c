@@ -288,16 +288,23 @@ static int text_plain(int x, int y, int max_w, const char* s, uint8_t flags, int
 		size_t n = strlen(s);
 		if (n > sizeof(buf) - 4) n = sizeof(buf) - 4;
 		size_t lo = 0, hi = n;
+		/* binary search for the longest prefix (cut on a character boundary) that fits with "…".
+		 * Every step must move lo up or hi down: backing mid off a UTF-8 continuation byte used to
+		 * land it back on lo, which looped forever (and froze the app) on long lines with "·". */
 		while (lo < hi) {
 			size_t mid = (lo + hi + 1) / 2;
-			while (mid > 0 && (s[mid] & 0xC0) == 0x80) mid--;
+			while (mid > lo && (s[mid] & 0xC0) == 0x80) mid--;
+			if (mid == lo) { /* no boundary at or below mid: try the next one above lo */
+				mid = lo + 1;
+				while (mid <= hi && (s[mid] & 0xC0) == 0x80) mid++;
+				if (mid > hi) break;
+			}
 			memcpy(buf, s, mid);
 			memcpy(buf + mid, "\xE2\x80\xA6", 4);
 			if (gfx_text_width(buf, flags, px) <= max_w) lo = mid;
 			else {
-				if (mid == 0) break;
 				hi = mid - 1;
-				while (hi > 0 && (s[hi] & 0xC0) == 0x80) hi--;
+				while (hi > lo && (s[hi] & 0xC0) == 0x80) hi--;
 			}
 		}
 		memcpy(buf, s, lo);

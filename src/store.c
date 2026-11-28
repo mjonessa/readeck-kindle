@@ -3,6 +3,7 @@
 #include "json.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -175,6 +176,8 @@ int store_open(rk_store* s, const char* dir)
 	return rc == -2 ? 0 : rc;
 }
 
+static bool read_file_exists(const char* p) { return access(p, F_OK) == 0; }
+
 int store_open_file(rk_store* s, const char* dir, const char* file)
 {
 	memset(s, 0, sizeof(*s));
@@ -188,8 +191,24 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 	}
 	snprintf(p, sizeof(p), "%s/%s", dir, file);
 	char* txt = read_file(p, NULL);
-	if (!txt) return -2;
-	jval* root = json_parse(txt);
+	jval* root = txt ? json_parse(txt) : NULL;
+	if (txt && !root) {
+		/* unreadable (e.g. cut short by a hard restart): set it aside rather than let the next save
+		 * overwrite it, and fall back to the copy the previous save kept */
+		char bad[1300];
+		snprintf(bad, sizeof(bad), "%s.bad", p);
+		rename(p, bad);
+		fprintf(stderr, "readeck: %s unreadable, kept as %s; trying the backup\n", file, bad);
+	}
+	if (!root) {
+		char bak[1300];
+		snprintf(bak, sizeof(bak), "%s.bak", p);
+		free(txt);
+		txt  = read_file(bak, NULL);
+		root = txt ? json_parse(txt) : NULL;
+		if (root) fprintf(stderr, "readeck: loaded %s.bak\n", file);
+		else if (!txt && !read_file_exists(p)) { free(txt); return -2; }
+	}
 	free(txt);
 	if (!root) return -1;
 	const char* ls = json_str(root, "last_sync", NULL);
@@ -294,7 +313,14 @@ int store_save(rk_store* s)
 	sb_puts(&b, "\n]}\n");
 	char p[1200];
 	snprintf(p, sizeof(p), "%s/%s", s->dir, s->file[0] ? s->file : "library.json");
+	/* keep the previous good copy: if a hard restart leaves the new file short, store_open falls
+	 * back to it */
+	char bak[1300];
+	snprintf(bak, sizeof(bak), "%s.bak", p);
+	if (!access(p, F_OK)) rename(p, bak);
 	int rc = write_file_atomic(p, b.s, b.len);
+	int dfd = open(s->dir, O_RDONLY);
+	if (dfd >= 0) { fsync(dfd); close(dfd); } /* make the renames stick too */
 	sb_free(&b);
 	return rc;
 }

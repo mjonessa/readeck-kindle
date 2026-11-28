@@ -186,6 +186,14 @@ OUT=$(run)
 echo "$OUT" | grep -q "not_downloaded=0" || fail "502 article retry: $OUT"
 [ -s "$T/data/articles/bm302.html" ] || fail "502 article not downloaded on retry"
 
+echo "12e. a library.json cut short by a hard restart: kept aside, backup loaded"
+N0=$("$CLI" "$T" list | wc -l | tr -d ' ')
+printf '{"version":2,"items":[{"id":"bm1' >"$T/data/library.json"
+N1=$("$CLI" "$T" list | wc -l | tr -d ' ')
+[ "$N1" = "$N0" ] || fail "backup not loaded ($N0 -> $N1)"
+[ -f "$T/data/library.json.bad" ] || fail "broken library not kept aside"
+run | grep -q "rc=0" || fail "sync after recovery"
+
 echo "12. OAuth device flow"
 cfg ""
 ( sleep 2; curl -s -XPOST "localhost:$PORT/_approve" >/dev/null ) &

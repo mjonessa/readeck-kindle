@@ -329,6 +329,15 @@ static void bg_wifi_status(const char* m) { bg_report(m, 0, 0); }
 
 static void result_path(char* p, size_t n) { snprintf(p, n, "%s/sync-result.bin", A.tmp); }
 
+static void clear_sync_files(void)
+{
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/library.sync.json", A.st.dir);
+	unlink(p);
+	snprintf(p, sizeof(p), "%s/library.sync.json.bak", A.st.dir);
+	unlink(p);
+}
+
 static void bg_child(void)
 {
 	signal(SIGTERM, SIG_DFL);
@@ -366,6 +375,7 @@ void app_sync(bool full)
 	char p[1200];
 	result_path(p, sizeof(p));
 	unlink(p);
+	clear_sync_files(); /* never merge a leftover from an earlier run */
 	int fds[2];
 	if (pipe(fds)) { fprintf(stderr, "readeck: pipe: %s\n", strerror(errno)); return; }
 	store_save(&A.st); /* the child starts from what's on disk too */
@@ -433,8 +443,7 @@ static void bg_merge_and_finish(void)
 		nst.file[0] = '\0';
 		store_close(&A.st);
 		A.st = nst;
-		snprintf(p, sizeof(p), "%s/library.sync.json", A.st.dir);
-		unlink(p);
+		clear_sync_files();
 		if (A.rid[0]) A.item = store_find(&A.st, A.rid);
 	} else {
 		if (rc == 0) rc = -2;
