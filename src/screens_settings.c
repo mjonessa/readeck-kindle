@@ -415,6 +415,7 @@ void dv_action(const hit* h)
 		snprintf(dv_msg, sizeof(dv_msg), "Images cleared. Image downloads are now off (Sync settings turns them back on).");
 		break;
 	case A_DV_CLEAR_ALL:
+		if (app_syncing()) { snprintf(dv_msg, sizeof(dv_msg), "A sync is running \xE2\x80\x94 try again when it finishes."); break; }
 		for (size_t i = 0; i < A.st.count; i++) store_delete_files(&A.st, &A.st.items[i]);
 		store_save(&A.st);
 		snprintf(dv_msg, sizeof(dv_msg), "All downloads cleared. The next sync fetches what the rule keeps.");

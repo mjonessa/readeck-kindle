@@ -161,6 +161,28 @@ static void draw_item_sheet(void)
 	         TX_ITALIC, S(13), AL_LEFT);
 }
 
+static int sync_line_y = -1;
+
+/* background sync progress: repaint just the status line, not the whole page */
+void lib_draw_sync_line(void)
+{
+	if (sync_line_y < 0) return;
+	if (!A.sync_msg[0]) { app_redraw(false); return; }
+	int h = S(26);
+	gfx_fill(S(28), sync_line_y - S(2), G.W - S(200), h, 0xFF);
+	gfx_text(S(28), sync_line_y, G.W - S(200), A.sync_msg, TX_ITALIC, S(14), AL_LEFT);
+	gfx_refresh_rect(S(28), sync_line_y - S(2), G.W - S(200), h, RF_FAST);
+}
+
+/* actions that change the library over the network wait for a background sync */
+static bool busy_syncing(void)
+{
+	if (!app_syncing()) return false;
+	snprintf(A.status, sizeof(A.status), "A sync is running \xE2\x80\x94 try again when it finishes.");
+	app_status(A.status);
+	return true;
+}
+
 void lib_draw(void)
 {
 	static const char* const R[]  = { "Browse", "Sync", "Settings", "Exit" };
@@ -180,7 +202,8 @@ void lib_draw(void)
 	app_battery(bat, sizeof(bat));
 	snprintf(right, sizeof(right), "%s%s%s", clk, bat[0] ? " \xC2\xB7 " : "", bat);
 	int px = S(14);
-	gfx_text(S(28), y + S(10), G.W - S(200), info, TX_ITALIC, px, AL_LEFT);
+	sync_line_y = y + S(10);
+	gfx_text(S(28), y + S(10), G.W - S(200), A.sync_msg[0] ? A.sync_msg : info, TX_ITALIC, px, AL_LEFT);
 	gfx_text(G.W - S(170), y + S(10), S(142), right, 0, px, AL_RIGHT);
 	y += S(38);
 	ui_hline(0, y, G.W, 1, 0xBB);
@@ -234,9 +257,8 @@ void lib_draw(void)
 		int      ry = y + r * row_h();
 		int      tp = S(19);
 		const char* tt = it->title[0] ? it->title : it->url;
-		int th = gfx_text_box(S(28), ry + S(12), G.W - S(56), ui_line_h(tp) * 2, tt, TX_BOLD, tp, false, true);
-		if (th <= 0 || th > ui_line_h(tp) * 2) th = ui_line_h(tp) * 2;
-		gfx_text_box(S(28), ry + S(12), G.W - S(56), th + S(4), tt, TX_BOLD, tp, false, false);
+		int nl = gfx_text_lines(S(28), ry + S(12), G.W - S(56), ui_line_h(tp), 2, tt, TX_BOLD, tp, false);
+		int th = (nl > 0 ? nl : 1) * ui_line_h(tp);
 		char meta[300], d[24], prog[32] = "";
 		date_short(it->created, d, sizeof(d));
 		if (it->progress >= 100) snprintf(prog, sizeof(prog), " \xC2\xB7 read");
@@ -309,6 +331,7 @@ static void item_action(int act)
 		A.ov         = OV_LABEL_PICK;
 		break;
 	case A_ITEM_REFRESH: {
+		if (busy_syncing()) return;
 		app_status("Fetching the latest text\xE2\x80\xA6");
 		bool on = false;
 		dev_wifi_ensure(30, &on, app_status);
@@ -702,6 +725,7 @@ void browse_action(const hit* h)
 	case A_BR_PREV: if (A.br_offset >= per) { A.br_offset -= per; browse_open(); } return;
 	case A_BR_NEXT: if (A.br_total < 0 || A.br_offset + per < A.br_total) { A.br_offset += per; browse_open(); } return;
 	case A_BR_GET: {
+		if (busy_syncing()) return;
 		int i = 0;
 		for (jval* b = A.br_items ? A.br_items->child : NULL; b; b = b->next, i++)
 			if (i == h->arg) br_get(b);
@@ -710,6 +734,7 @@ void browse_action(const hit* h)
 		return;
 	}
 	case A_BR_GET_PAGE: {
+		if (busy_syncing()) return;
 		int ok = 0;
 		for (jval* b = A.br_items ? A.br_items->child : NULL; b; b = b->next) {
 			if (id_on_kindle(json_str(b, "id", ""))) continue;

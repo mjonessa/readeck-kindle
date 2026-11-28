@@ -9,7 +9,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -146,33 +149,10 @@ void app_apply_reading_settings(void)
 
 /* ------------------------------------------------------------ sync */
 
-static void sync_cb(void* u, const char* msg, int done, int total)
-{
-	(void) u;
-	char line[256];
-	if (total > 0) snprintf(line, sizeof(line), "%s (%d of %d)", msg, done + 1, total);
-	else snprintf(line, sizeof(line), "%s\xE2\x80\xA6", msg);
-	app_status(line);
-}
-
 static void wifi_status(const char* m) { app_status(m); }
 
-void app_sync(bool full)
+static void sync_finished(int rc, const sync_result* r)
 {
-	app_status("Syncing with Readeck\xE2\x80\xA6");
-	bool turned_on = false;
-	if (!dev_wifi_ensure(30, &turned_on, wifi_status)) {
-		snprintf(A.err, sizeof(A.err), "Wi-Fi didn't connect. Your changes are saved on the Kindle and will go up next time.");
-		snprintf(A.err_detail, sizeof(A.err_detail), "Wi-Fi: not connected after 30 s\n");
-		A.err_open = false;
-		app_redraw(true);
-		return;
-	}
-	sync_result r;
-	int         rc;
-	if (full) rc = sync_run(&A.cfg, &A.st, A.tmp, sync_cb, NULL, &r);
-	else rc = sync_push_only(&A.cfg, &A.st, A.tmp, &r);
-	if (turned_on && A.cfg.wifi_off_after_sync) dev_wifi_off();
 	char ts[16];
 	app_clock(ts, sizeof(ts));
 	if (rc == 0) {
@@ -180,17 +160,332 @@ void app_sync(bool full)
 		A.st.last_sync = strdup(ts);
 		A.err[0]       = '\0';
 		A.synced_at    = time(NULL);
-		store_save(&A.st);
 	} else {
-		snprintf(A.err, sizeof(A.err), "%s%s", r.error[0] ? r.error : "Sync didn't finish.",
-		         r.pending ? (r.pending == 1 ? " Your 1 change is saved and will go up next time."
-		                                     : " Your changes are saved and will go up next time.")
-		                   : "");
-		snprintf(A.err_detail, sizeof(A.err_detail), "%s", r.detail);
+		snprintf(A.err, sizeof(A.err), "%s%s", r->error[0] ? r->error : "Sync didn't finish.",
+		         r->pending ? (r->pending == 1 ? " Your 1 change is saved and will go up next time."
+		                                       : " Your changes are saved and will go up next time.")
+		                    : "");
+		snprintf(A.err_detail, sizeof(A.err_detail), "%s", r->detail);
 		A.err_open = false;
 	}
-	if (A.screen == SCR_LIBRARY) lib_build_visible();
-	app_redraw(true);
+	store_save(&A.st);
+}
+
+/* Blocking: only for the push before exit (the app is closing anyway) */
+static void sync_blocking_push(void)
+{
+	app_status("Sending your changes\xE2\x80\xA6");
+	bool turned_on = false;
+	if (!dev_wifi_ensure(30, &turned_on, wifi_status)) return;
+	sync_result r;
+	int         rc = sync_push_only(&A.cfg, &A.st, A.tmp, &r);
+	if (turned_on && A.cfg.wifi_off_after_sync) dev_wifi_off();
+	sync_finished(rc, &r);
+}
+
+/* ---- background sync ----
+ * A full sync runs in a forked child, which gets a copy-on-write snapshot of the library. It
+ * syncs that copy, saves it as library.sync.json and reports progress down a pipe; the UI stays
+ * live meanwhile. When the child is done we load its library and re-apply whatever the reader
+ * changed locally in the meantime (local changes win, as everywhere else), then swap it in. */
+
+typedef struct {
+	char   id[64];
+	int    progress;
+	double pos;
+	bool   pinned, excluded, want_archive, want_mark, mark_value, downloaded;
+	char*  add_labels;
+	char*  del_labels;
+	char*  labels;
+} snap_item;
+
+static pid_t      bg_pid = -1;
+static int        bg_fd  = -1;
+static int        bg_wfd = -1; /* child side */
+static snap_item* snap;
+static size_t     nsnap;
+static char       bg_buf[512];
+static size_t     bg_len;
+
+bool app_syncing(void) { return bg_pid > 0; }
+
+static char* labels_joined(const rk_item* it)
+{
+	size_t n = 1;
+	for (int i = 0; i < it->nlabels; i++) n += strlen(it->labels[i]) + 1;
+	char* s = calloc(1, n);
+	for (int i = 0; i < it->nlabels; i++) { strcat(s, it->labels[i]); strcat(s, ","); }
+	return s;
+}
+
+static void snap_free(void)
+{
+	for (size_t i = 0; i < nsnap; i++) {
+		free(snap[i].add_labels);
+		free(snap[i].del_labels);
+		free(snap[i].labels);
+	}
+	free(snap);
+	snap  = NULL;
+	nsnap = 0;
+}
+
+static void snap_take(void)
+{
+	snap_free();
+	snap  = calloc(A.st.count ? A.st.count : 1, sizeof(*snap));
+	nsnap = A.st.count;
+	for (size_t i = 0; i < nsnap; i++) {
+		const rk_item* it = &A.st.items[i];
+		snap_item*     s  = &snap[i];
+		snprintf(s->id, sizeof(s->id), "%s", it->id);
+		s->progress     = it->progress;
+		s->pos          = it->pos;
+		s->pinned       = it->pinned;
+		s->excluded     = it->excluded;
+		s->want_archive = it->want_archive;
+		s->want_mark    = it->want_mark;
+		s->mark_value   = it->mark_value;
+		s->downloaded   = it->downloaded;
+		s->add_labels   = strdup(it->add_labels ? it->add_labels : "");
+		s->del_labels   = strdup(it->del_labels ? it->del_labels : "");
+		s->labels       = labels_joined(it);
+	}
+}
+
+static const snap_item* snap_find(const char* id)
+{
+	for (size_t i = 0; i < nsnap; i++)
+		if (!strcmp(snap[i].id, id)) return &snap[i];
+	return NULL;
+}
+
+static bool str_differs(const char* a, const char* b) { return strcmp(a ? a : "", b ? b : ""); }
+
+/* did the UI change this item while the sync ran? */
+static bool changed_since_snap(const rk_item* it)
+{
+	const snap_item* s = snap_find(it->id);
+	if (!s) return true; /* added meanwhile */
+	char* l    = labels_joined(it);
+	bool  diff = s->progress != it->progress || s->pos != it->pos || s->pinned != it->pinned ||
+	            s->excluded != it->excluded || s->want_archive != it->want_archive || s->want_mark != it->want_mark ||
+	            s->mark_value != it->mark_value || s->downloaded != it->downloaded ||
+	            str_differs(s->add_labels, it->add_labels) || str_differs(s->del_labels, it->del_labels) ||
+	            strcmp(s->labels, l);
+	free(l);
+	return diff;
+}
+
+static void copy_local(rk_item* d, const rk_item* s)
+{
+	d->progress     = s->progress;
+	d->pos          = s->pos;
+	d->changed_at   = s->changed_at;
+	d->pinned       = s->pinned;
+	d->excluded     = s->excluded;
+	d->dirty        = d->dirty || s->dirty;
+	d->want_archive = s->want_archive;
+	d->want_mark    = s->want_mark;
+	d->mark_value   = s->mark_value;
+	item_set_str(&d->add_labels, s->add_labels);
+	item_set_str(&d->del_labels, s->del_labels);
+	item_set_labels(d, (const char* const*) s->labels, s->nlabels);
+	if (s->excluded || !s->downloaded) { /* removed from the Kindle meanwhile: files are gone */
+		d->downloaded = s->downloaded;
+		d->bytes      = s->bytes;
+	}
+}
+
+static void copy_meta(rk_item* d, const rk_item* s)
+{
+	item_set_str(&d->title, s->title);
+	item_set_str(&d->site, s->site);
+	item_set_str(&d->url, s->url);
+	snprintf(d->updated, sizeof(d->updated), "%s", s->updated);
+	snprintf(d->created, sizeof(d->created), "%s", s->created);
+	d->word_count       = s->word_count;
+	d->server_progress  = s->server_progress;
+	d->server_marked    = s->server_marked;
+	d->has_article      = s->has_article;
+	d->downloaded       = s->downloaded;
+	d->downloaded_words = s->downloaded_words;
+	d->bytes            = s->bytes;
+	d->in_rule          = s->in_rule;
+	d->in_collection    = s->in_collection;
+}
+
+static void bg_report(const char* msg, int done, int total)
+{
+	char line[300];
+	int  n = snprintf(line, sizeof(line), "%d\t%d\t%s\n", done, total, msg);
+	if (bg_wfd >= 0 && n > 0 && write(bg_wfd, line, (size_t) (n < (int) sizeof(line) ? n : (int) sizeof(line) - 1)) < 0) {}
+}
+static void bg_cb(void* u, const char* msg, int done, int total) { (void) u; bg_report(msg, done, total); }
+static void bg_wifi_status(const char* m) { bg_report(m, 0, 0); }
+
+static void result_path(char* p, size_t n) { snprintf(p, n, "%s/sync-result.bin", A.tmp); }
+
+static void bg_child(void)
+{
+	signal(SIGTERM, SIG_DFL);
+	signal(SIGINT, SIG_DFL);
+	signal(SIGHUP, SIG_DFL);
+	snprintf(A.st.file, sizeof(A.st.file), "library.sync.json");
+	sync_result r;
+	memset(&r, 0, sizeof(r));
+	int  rc        = -1;
+	bool turned_on = false;
+	if (dev_wifi_ensure(30, &turned_on, bg_wifi_status)) {
+		rc = sync_run(&A.cfg, &A.st, A.tmp, bg_cb, NULL, &r);
+		if (turned_on && A.cfg.wifi_off_after_sync) dev_wifi_off();
+	} else {
+		snprintf(r.error, sizeof(r.error), "Wi-Fi didn't connect. Your changes are saved on the Kindle and will go up next time.");
+		snprintf(r.detail, sizeof(r.detail), "Wi-Fi: not connected after 30 s\n");
+		rc = -1;
+	}
+	store_save(&A.st); /* -> library.sync.json */
+	char p[1200];
+	result_path(p, sizeof(p));
+	FILE* f = fopen(p, "wb");
+	if (f) {
+		if (fwrite(&rc, sizeof(rc), 1, f) != 1 || fwrite(&r, sizeof(r), 1, f) != 1) {}
+		fclose(f);
+	}
+	fflush(stderr);
+	_exit(0);
+}
+
+void app_sync(bool full)
+{
+	if (!full) { sync_blocking_push(); return; }
+	if (bg_pid > 0) return; /* already running */
+	char p[1200];
+	result_path(p, sizeof(p));
+	unlink(p);
+	int fds[2];
+	if (pipe(fds)) { fprintf(stderr, "readeck: pipe: %s\n", strerror(errno)); return; }
+	store_save(&A.st); /* the child starts from what's on disk too */
+	snap_take();
+	fflush(stderr);
+	pid_t pid = fork();
+	if (pid < 0) {
+		close(fds[0]);
+		close(fds[1]);
+		snap_free();
+		fprintf(stderr, "readeck: fork: %s\n", strerror(errno));
+		return;
+	}
+	if (pid == 0) {
+		close(fds[0]);
+		bg_wfd = fds[1];
+		bg_child();
+	}
+	close(fds[1]);
+	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+	fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	bg_pid = pid;
+	bg_fd  = fds[0];
+	bg_len = 0;
+	input_watch_sync(bg_fd);
+	snprintf(A.sync_msg, sizeof(A.sync_msg), "Syncing\xE2\x80\xA6");
+	if (A.screen == SCR_LIBRARY) lib_draw_sync_line();
+}
+
+static void bg_merge_and_finish(void)
+{
+	int st = 0;
+	waitpid(bg_pid, &st, 0);
+	bg_pid = -1;
+	close(bg_fd);
+	bg_fd = -1;
+	input_watch_sync(-1);
+	A.sync_msg[0] = '\0';
+
+	int         rc = -2;
+	sync_result r;
+	memset(&r, 0, sizeof(r));
+	char p[1200];
+	result_path(p, sizeof(p));
+	FILE* f = fopen(p, "rb");
+	if (f) {
+		if (fread(&rc, sizeof(rc), 1, f) != 1 || fread(&r, sizeof(r), 1, f) != 1) rc = -2;
+		fclose(f);
+		unlink(p);
+	}
+	rk_store nst;
+	if (store_open_file(&nst, A.st.dir, "library.sync.json") == 0) {
+		/* re-apply what changed here while the sync ran */
+		for (size_t i = 0; i < A.st.count; i++) {
+			const rk_item* old = &A.st.items[i];
+			if (!changed_since_snap(old)) continue;
+			rk_item* n = store_find(&nst, old->id);
+			if (!n) { /* added here meanwhile (or dropped by the sync while being changed): keep it */
+				n = store_add(&nst, old->id);
+				if (!n) continue;
+				copy_meta(n, old);
+			}
+			copy_local(n, old);
+		}
+		nst.file[0] = '\0';
+		store_close(&A.st);
+		A.st = nst;
+		snprintf(p, sizeof(p), "%s/library.sync.json", A.st.dir);
+		unlink(p);
+		if (A.rid[0]) A.item = store_find(&A.st, A.rid);
+	} else {
+		if (rc == 0) rc = -2;
+		if (!r.error[0]) snprintf(r.error, sizeof(r.error), "The sync stopped unexpectedly.");
+		snprintf(r.detail + strlen(r.detail), sizeof(r.detail) - strlen(r.detail), "sync child exit status %d\n", st);
+	}
+	snap_free();
+	sync_finished(rc, &r);
+	lib_build_visible();
+	/* don't flash the page someone is reading; lists and the library show the new state */
+	if (A.screen != SCR_READER && A.screen != SCR_CONTENTS && A.screen != SCR_END) app_redraw(false);
+}
+
+/* progress lines from the child: "done\ttotal\tmessage\n" */
+static void bg_read(void)
+{
+	for (;;) {
+		ssize_t n = read(bg_fd, bg_buf + bg_len, sizeof(bg_buf) - 1 - bg_len);
+		if (n > 0) {
+			bg_len += (size_t) n;
+			bg_buf[bg_len] = '\0';
+			char* nl;
+			while ((nl = strchr(bg_buf, '\n'))) {
+				*nl        = '\0';
+				int   done = 0, total = 0;
+				char* t1   = strchr(bg_buf, '\t');
+				char* t2   = t1 ? strchr(t1 + 1, '\t') : NULL;
+				if (t2) {
+					done  = atoi(bg_buf);
+					total = atoi(t1 + 1);
+					if (total > 0) snprintf(A.sync_msg, sizeof(A.sync_msg), "%s (%d of %d)", t2 + 1, done + 1, total);
+					else snprintf(A.sync_msg, sizeof(A.sync_msg), "%s\xE2\x80\xA6", t2 + 1);
+				}
+				size_t used = (size_t) (nl + 1 - bg_buf);
+				memmove(bg_buf, nl + 1, bg_len - used + 1);
+				bg_len -= used;
+			}
+			if (bg_len >= sizeof(bg_buf) - 1) bg_len = 0; /* overlong line: drop it */
+			continue;
+		}
+		if (n == 0) { bg_merge_and_finish(); return; } /* child closed the pipe: done */
+		if (errno == EINTR) continue;
+		break; /* EAGAIN: wait for more */
+	}
+	if (A.screen == SCR_LIBRARY) lib_draw_sync_line();
+}
+
+/* quitting mid-sync: let it finish (it's usually close), so nothing is half-merged */
+static void bg_wait(void)
+{
+	if (bg_pid <= 0) return;
+	app_status("Finishing the sync\xE2\x80\xA6");
+	fcntl(bg_fd, F_SETFL, fcntl(bg_fd, F_GETFL) & ~O_NONBLOCK);
+	while (bg_pid > 0) bg_read();
 }
 
 /* ------------------------------------------------------------ screens */
@@ -297,6 +592,7 @@ static void handle(const in_event* ev)
 		gfx_refresh(RF_FULL);
 		break;
 	case IN_WAKE: A.woke = true; app_redraw(true); break;
+	case IN_SYNC: bg_read(); break;
 	case IN_TICK:
 		if (A.screen == SCR_SERVER) server_tick();
 		break;
@@ -373,6 +669,8 @@ int main(int argc, char** argv)
 		handle(&ev);
 	}
 
+	if (g_quit && bg_pid > 0) kill(bg_pid, SIGTERM); /* killed: don't hang around */
+	bg_wait();
 	if (A.screen == SCR_READER) reader_save();
 	store_save(&A.st);
 	bool pending = false;

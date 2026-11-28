@@ -320,6 +320,66 @@ int gfx_text_inverse(int x, int y, int max_w, const char* s, uint8_t flags, int 
 	return w;
 }
 
+/* drop trailing spaces, , ; : - and en/em dashes before an ellipsis */
+static size_t trim_end(const char* p, size_t n)
+{
+	for (;;) {
+		if (n > 0 && strchr(" ,;:-", p[n - 1])) n--;
+		else if (n >= 3 && (!memcmp(p + n - 3, "\xE2\x80\x93", 3) || !memcmp(p + n - 3, "\xE2\x80\x94", 3))) n -= 3;
+		else return n;
+	}
+}
+
+int gfx_text_lines(int x, int y, int w, int line_h, int max_lines, const char* s, uint8_t flags, int px, bool measure_only)
+{
+	if (!s || !*s || w <= 0 || max_lines < 1) return 0;
+	char        buf[1024];
+	const char* p = s;
+	int         n = 0;
+	while (*p && n < max_lines) {
+		while (*p == ' ') p++;
+		if (!*p) break;
+		bool   last = n == max_lines - 1;
+		size_t len  = strlen(p);
+		if (len > sizeof(buf) - 4) len = sizeof(buf) - 4;
+		size_t fit = 0; /* bytes of p that go on this line, ending at a word boundary */
+		bool   all = false;
+		for (size_t e = 0; e < len;) {
+			while (e < len && p[e] != ' ') e++; /* end of the next word */
+			bool rest_fits = e >= len;
+			size_t k       = rest_fits ? e : trim_end(p, e);
+			memcpy(buf, p, k);
+			buf[k] = 0;
+			if (last && !rest_fits) memcpy(buf + k, "\xE2\x80\xA6", 4);
+			if (gfx_text_width(buf, flags, px) > w) break;
+			fit = e;
+			all = rest_fits;
+			while (e < len && p[e] == ' ') e++;
+		}
+		const char* draw;
+		size_t      adv;
+		if (!fit) { /* a single word wider than the line: let gfx_text cut it with "…" */
+			size_t e = 0;
+			while (e < len && p[e] != ' ') e++;
+			memcpy(buf, p, e);
+			buf[e] = 0;
+			draw   = buf;
+			adv    = e;
+		} else {
+			size_t k = all ? fit : (last ? trim_end(p, fit) : fit);
+			memcpy(buf, p, k);
+			buf[k] = 0;
+			if (last && !all) memcpy(buf + k, "\xE2\x80\xA6", 4);
+			draw = buf;
+			adv  = fit;
+		}
+		if (!measure_only) gfx_text(x, y + n * line_h, w, draw, flags, px, AL_LEFT);
+		n++;
+		p += adv;
+	}
+	return n;
+}
+
 int gfx_text_box(int x, int y, int w, int h, const char* s, uint8_t flags, int px, bool centered, bool measure_only)
 {
 	if (!s || !*s) return 0;

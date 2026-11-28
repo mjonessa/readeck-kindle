@@ -171,6 +171,12 @@ bool item_is_favourite(const rk_item* it) { return it->want_mark ? it->mark_valu
 
 int store_open(rk_store* s, const char* dir)
 {
+	int rc = store_open_file(s, dir, "library.json");
+	return rc == -2 ? 0 : rc;
+}
+
+int store_open_file(rk_store* s, const char* dir, const char* file)
+{
 	memset(s, 0, sizeof(*s));
 	snprintf(s->dir, sizeof(s->dir), "%s", dir);
 	mkdir(dir, 0755);
@@ -180,9 +186,9 @@ int store_open(rk_store* s, const char* dir)
 		snprintf(p, sizeof(p), "%s/%s", dir, subs[i]);
 		mkdir(p, 0755);
 	}
-	snprintf(p, sizeof(p), "%s/library.json", dir);
+	snprintf(p, sizeof(p), "%s/%s", dir, file);
 	char* txt = read_file(p, NULL);
-	if (!txt) return 0;
+	if (!txt) return -2;
 	jval* root = json_parse(txt);
 	free(txt);
 	if (!root) return -1;
@@ -287,7 +293,7 @@ int store_save(rk_store* s)
 	}
 	sb_puts(&b, "\n]}\n");
 	char p[1200];
-	snprintf(p, sizeof(p), "%s/library.json", s->dir);
+	snprintf(p, sizeof(p), "%s/%s", s->dir, s->file[0] ? s->file : "library.json");
 	int rc = write_file_atomic(p, b.s, b.len);
 	sb_free(&b);
 	return rc;

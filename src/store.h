@@ -58,9 +58,11 @@ typedef struct {
 	int      incremental;    /* -1 unsupported by the server, 0 unknown, 1 works */
 	char     rule_key[300];  /* rule the cached state was built for; a change forces a full pull */
 	bool     server_oauth;  /* server advertises OAuth */
+	char     file[32];      /* metadata file in dir; "" = library.json (a background sync uses its own) */
 } rk_store;
 
 int      store_open(rk_store* s, const char* dir);
+int      store_open_file(rk_store* s, const char* dir, const char* file); /* -2: file missing */
 int      store_save(rk_store* s);
 void     store_close(rk_store* s);
 rk_item* store_find(rk_store* s, const char* id);

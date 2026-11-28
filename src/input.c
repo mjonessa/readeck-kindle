@@ -25,7 +25,7 @@
 #define KEY_PG_BACK_B 193
 #define KEY_PG_FWD_B 191
 
-static struct pollfd pfd[MAX_DEV + 2];
+static struct pollfd pfd[MAX_DEV + 3];
 static int           ndev;
 static int           touch_fd = -1;
 static int           max_x, max_y;
@@ -35,6 +35,7 @@ static bool          keys_swapped;
 static FILE*         power;
 static pid_t         power_pid = -1;
 static int           extra_fd = -1;
+static int           sync_fd  = -1;
 static FILE*         script;
 
 /* touch state */
@@ -167,6 +168,7 @@ void input_set_geometry(int native_w, int native_h, int rotation, bool swap_keys
 }
 
 void input_watch_fd(int fd) { extra_fd = fd; }
+void input_watch_sync(int fd) { sync_fd = fd; }
 
 /* raw touch -> native portrait pixels -> logical (rotated) coordinates */
 static void map(int ax, int ay, int* ox, int* oy)
@@ -225,6 +227,10 @@ in_event input_wait(int timeout_ms)
 	in_event ev;
 	memset(&ev, 0, sizeof(ev));
 	if (script) {
+		if (sync_fd >= 0) { /* deterministic tests: finish the background sync before the next step */
+			struct pollfd q = { sync_fd, POLLIN, 0 };
+			if (poll(&q, 1, -1) > 0) { ev.kind = IN_SYNC; ev.fd = sync_fd; return ev; }
+		}
 		if (extra_fd >= 0) { /* let pending fds be served between script steps */
 			struct pollfd q = { extra_fd, POLLIN, 0 };
 			if (poll(&q, 1, 0) > 0) { ev.kind = IN_FD; ev.fd = extra_fd; return ev; }
@@ -236,6 +242,7 @@ in_event input_wait(int timeout_ms)
 		int n = ndev;
 		if (power) { pfd[n].fd = fileno(power); pfd[n].events = POLLIN; n++; }
 		if (extra_fd >= 0) { pfd[n].fd = extra_fd; pfd[n].events = POLLIN; n++; }
+		if (sync_fd >= 0) { pfd[n].fd = sync_fd; pfd[n].events = POLLIN; n++; }
 		int wait = -1;
 		if (down && !held) wait = (int) (t_down + HOLD_MS - now_ms());
 		if (deadline >= 0) {
@@ -260,6 +267,12 @@ in_event input_wait(int timeout_ms)
 			continue;
 		}
 		for (int i = 0; i < n; i++) {
+			/* a finished sync child closes its pipe: that's POLLHUP, maybe without POLLIN */
+			if (pfd[i].fd == sync_fd && (pfd[i].revents & (POLLIN | POLLHUP | POLLERR))) {
+				ev.kind = IN_SYNC;
+				ev.fd   = sync_fd;
+				return ev;
+			}
 			if (!(pfd[i].revents & POLLIN)) continue;
 			if (power && pfd[i].fd == fileno(power)) {
 				char line[256];

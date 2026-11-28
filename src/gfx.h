@@ -33,6 +33,9 @@ int  gfx_text(int x, int y, int max_w, const char* s, uint8_t flags, int px, int
 /* Same, white text (for black buttons) */
 int  gfx_text_inverse(int x, int y, int max_w, const char* s, uint8_t flags, int px, int align);
 /* Wrapped text in a box; returns height used (or measured, if measure_only). */
+/* Word-wrapped text in at most max_lines lines of line_h; the last line ends in "…" at a word
+ * boundary if the text doesn't fit. Returns lines used (measure_only: draws nothing). */
+int  gfx_text_lines(int x, int y, int w, int line_h, int max_lines, const char* s, uint8_t flags, int px, bool measure_only);
 int  gfx_text_box(int x, int y, int w, int h, const char* s, uint8_t flags, int px, bool centered, bool measure_only);
 
 void gfx_fill(int x, int y, int w, int h, uint8_t gray);

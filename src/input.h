@@ -20,6 +20,7 @@ typedef enum {
 	IN_TICK,      /* timeout elapsed */
 	IN_FD,        /* an extra fd is readable (fd set) */
 	IN_SHOT,      /* script: take a screenshot (name set) */
+	IN_SYNC,      /* the background sync pipe is readable */
 	IN_QUIT,
 } in_kind;
 
@@ -35,6 +36,7 @@ int      input_open(void);
 void     input_close(void);
 void     input_set_geometry(int native_w, int native_h, int rotation, bool swap_keys);
 void     input_watch_fd(int fd);  /* -1 clears */
+void     input_watch_sync(int fd); /* background sync pipe, -1 clears; scripts wait for it to finish */
 in_event input_wait(int timeout_ms); /* -1 = forever */
 bool     input_scripted(void);
 

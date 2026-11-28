@@ -58,6 +58,7 @@ typedef struct {
 	char      err_detail[1024];
 	bool      err_open;
 	time_t    synced_at;
+	char      sync_msg[160]; /* background sync progress; "" when idle */
 
 	/* library */
 	int       lib_filter;  /* 0 all, 1 in progress, 2 pinned, 3 favourites, 4 label */
@@ -147,7 +148,9 @@ enum {
 void app_redraw(bool full);
 void app_refresh(bool full);
 void app_status(const char* msg);
-void app_sync(bool full);
+void app_sync(bool full);       /* full: in the background; false: push only, blocking (exit) */
+bool app_syncing(void);
+void lib_draw_sync_line(void);
 void app_set_screen(screen_id s);
 void app_save_settings(void);
 void app_apply_reading_settings(void);
