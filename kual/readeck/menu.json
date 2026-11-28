@@ -7,7 +7,9 @@
 				{ "name": "Open Readeck", "priority": 1, "action": "bin/readeck.sh", "exitmenu": true },
 				{ "name": "Sync in background", "priority": 2, "action": "bin/sync.sh", "exitmenu": false },
 				{ "name": "Show last log", "priority": 3, "action": "bin/showlog.sh", "exitmenu": false },
-				{ "name": "Stop background sync", "priority": 4, "action": "bin/stop-scheduler.sh", "exitmenu": false }
+				{ "name": "Stop background sync", "priority": 4, "action": "bin/stop-scheduler.sh", "exitmenu": false },
+				{ "name": "Add to library", "priority": 5, "action": "bin/shortcut.sh", "exitmenu": false },
+				{ "name": "Remove from library", "priority": 6, "action": "bin/shortcut.sh", "params": "remove", "exitmenu": false }
 			]
 		}
 	]
