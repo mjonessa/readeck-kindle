@@ -204,7 +204,6 @@ static in_event script_event(void)
 		else if (!strcmp(cmd, "hold") && sscanf(line, "%*s %d %d", &p1, &p2) == 2) { ev.kind = IN_HOLD; ev.x = p1; ev.y = p2; }
 		else if (!strcmp(cmd, "drag") && sscanf(line, "%*s %d %d", &p1, &p2) == 2) { ev.kind = IN_DRAG; ev.x = p1; ev.y = p2; }
 		else if (!strcmp(cmd, "release") && sscanf(line, "%*s %d %d", &p1, &p2) == 2) { ev.kind = IN_HOLD_END; ev.x = p1; ev.y = p2; }
-		else if (!strcmp(cmd, "edge") && sscanf(line, "%*s %d", &p1) == 1) { ev.kind = IN_EDGE; ev.dy = p1; }
 		else if (!strcmp(cmd, "swipe") && sscanf(line, "%*s %63s %d %d", a, &p3, &p4) >= 1) {
 			ev.kind = IN_SWIPE;
 			ev.x    = p3 ? p3 : 600;
@@ -325,7 +324,6 @@ in_event input_wait(int timeout_ms)
 				int ex = lx, ey = ly;
 				int dx = ex - x0, dy = ey - y0;
 				if (held) { ev.kind = IN_HOLD_END; ev.x = ex; ev.y = ey; return ev; }
-				if (x0 < 80 && abs(dy) > 120 && abs(dy) > 2 * abs(dx)) { ev.kind = IN_EDGE; ev.dy = dy; ev.x = x0; ev.y = y0; return ev; }
 				if (moved && (abs(dx) > 120 || abs(dy) > 120)) { ev.kind = IN_SWIPE; ev.dx = dx; ev.dy = dy; ev.x = x0; ev.y = y0; return ev; }
 				ev.x = x0;
 				ev.y = y0;

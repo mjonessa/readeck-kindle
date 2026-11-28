@@ -322,9 +322,7 @@ static void draw_light_sheet(void)
 	int         bw     = (G.W - S(40) - S(12)) / 3;
 	for (int i = 0; i < 3; i++) ui_button(S(20) + i * (bw + S(6)), yy, bw, S(48), pre[i], BTN_THIN, S(15), A_LT_PRESET, i);
 	yy += S(58);
-	gfx_text(S(20), yy, G.W - S(40), warm >= 0 ? "Tip: swipe up or down along the left edge to change brightness while reading."
-	                                           : "Warmth shows only on an Oasis with an amber light. Swipe the left edge for brightness.",
-	         TX_ITALIC, S(13), AL_LEFT);
+	if (warm < 0) gfx_text(S(20), yy, G.W - S(40), "Warmth shows only on an Oasis with an amber light.", TX_ITALIC, S(13), AL_LEFT);
 }
 
 static void draw_select_bar(void)
@@ -544,17 +542,6 @@ void reader_event(const in_event* ev)
 		if (abs(ev->dx) > abs(ev->dy)) turn(ev->dx < 0 ? 1 : -1);
 		else if (ev->dy > 0 && ev->y < G.H / 5) { A.ov = OV_MENU; app_redraw(false); }
 		break;
-	case IN_EDGE: {
-		int cur_l = dev_light_get();
-		if (cur_l < 0) break;
-		int step = -ev->dy * 24 / (G.H * 2 / 3);
-		if (!step) step = ev->dy < 0 ? 1 : -1;
-		dev_light_set(cur_l + step);
-		char m[64];
-		snprintf(m, sizeof(m), "Brightness %d / 24", dev_light_get());
-		app_status(m);
-		break;
-	}
 	case IN_HOLD:
 		if (A.ov != OV_NONE) break;
 		A.selecting = true;

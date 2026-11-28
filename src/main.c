@@ -586,9 +586,6 @@ static void handle(const in_event* ev)
 		if (A.screen == SCR_READER) reader_event(ev);
 		else if (A.screen == SCR_LIBRARY && ev->kind == IN_HOLD) lib_hold(ev->x, ev->y);
 		break;
-	case IN_EDGE:
-		if (A.screen == SCR_READER) reader_event(ev);
-		break;
 	case IN_SWIPE:
 		if (A.screen == SCR_READER) { reader_event(ev); break; }
 		if (abs(ev->dx) > abs(ev->dy)) page_event(ev->dx < 0 ? 1 : -1);

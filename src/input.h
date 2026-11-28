@@ -12,7 +12,6 @@ typedef enum {
 	IN_DRAG,      /* moved while held (after IN_HOLD) */
 	IN_HOLD_END,  /* lifted after a hold */
 	IN_SWIPE,     /* dx/dy set */
-	IN_EDGE,      /* vertical swipe along the left edge: dy set (brightness) */
 	IN_KEY_FWD,
 	IN_KEY_BACK,
 	IN_SLEEP,

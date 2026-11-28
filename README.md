@@ -38,7 +38,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - swappable page-button direction (set for portrait; in landscape the buttons keep that order on the turned device).
 - **Reader menu**: Library, Contents (headings and highlights, plus go to 0/25/50/75 %/end), Text, Light, Finish, Archive, and a page slider.
 - **Highlights**: hold a word and drag to select, pick one of Readeck's colours (four grey patterns, plus "Line" for Readeck's transparent highlight) and optionally add a note. Tap a highlight to change or remove it.
-- **Light**: brightness and warmth (warmth only on Oasis models with an amber light), Off/Daytime/Bedtime presets. Swiping along the left edge changes brightness anywhere.
+- **Light**: brightness and warmth (warmth only on Oasis models with an amber light), Off/Daytime/Bedtime presets.
 - **End-of-article screen**:
   - mark read + archive (the default; page-forward again takes it), mark read and keep, or leave as is;
   - favourite;
@@ -144,14 +144,14 @@ On a **Kindle Oasis 3 (2019), FW 5.17.1**:
 - pausing the stock UI while Readeck runs and restoring it on exit. On FW 5.x Readeck pauses the window manager (`awesome`) and stops the `statusbar` job, as KOReader does; pausing the framework (`cvm`) instead makes the Kindle ignore the power button;
 - the power button, the sleep screen and waking up;
 - battery level in the headers;
+- light and warmth (`flIntensity`, `currentAmberLevel`) and hardware dark mode;
+- the phone setup page on port 8080;
+- Exit to Kindle home, including when Readeck was opened from the library shortcut;
 - sync (full, incremental and in the background), sign-in, and in-app updates.
 
 Not tried on a real Kindle yet:
 
-- light and warmth (`flIntensity`, `currentAmberLevel`);
-- hardware dark mode;
 - background sync while the Kindle sleeps (`rtcWakeup`), which is experimental;
-- the phone setup page on port 8080;
 - "Where I came from" as the Exit target;
 - other models, including the 191/193 page-key codes.
 
