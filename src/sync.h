@@ -13,6 +13,8 @@ typedef struct {
 	int  downloaded; /* articles fetched */
 	int  highlights; /* highlights sent or received */
 	int  errors;
+	int  not_downloaded;  /* articles the server wouldn't hand over; the sync still counts as done */
+	char dl_error[80];    /* why the first of them failed, e.g. "HTTP 502" */
 	int  pending;    /* changes still waiting after this sync */
 	char error[300]; /* plain-language summary of the first problem */
 	char detail[1024]; /* short log for the Details view */

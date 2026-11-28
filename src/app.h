@@ -59,6 +59,7 @@ typedef struct {
 	bool      err_open;
 	time_t    synced_at;
 	char      sync_msg[160]; /* background sync progress; "" when idle */
+	char      sync_note[120]; /* quiet note from the last sync, e.g. articles it couldn't download */
 
 	/* library */
 	int       lib_filter;  /* 0 all, 1 in progress, 2 pinned, 3 favourites, 4 label */

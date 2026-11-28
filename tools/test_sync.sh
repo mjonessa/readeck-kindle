@@ -172,6 +172,20 @@ cfg "rule_collection = gone
 rule_collection_name = Old one"
 run | grep -q "no longer exists" || fail "missing collection message"
 
+echo "12d. an article the server won't send (proxy 502) doesn't fail the sync, and is retried"
+cfg "rule = newest
+rule_count = 50"
+run >/dev/null
+curl -s -XPOST "localhost:$PORT/_set" -d '{"bm302":{"id":"bm302","title":"Too big for the proxy","site_name":"x","url":"u","created":"2099-02-01T00:00:00Z","read_progress":0,"is_archived":false,"is_marked":false,"labels":[],"has_article":true,"state":0,"word_count":900,"_article_status":502}}' >/dev/null
+OUT=$(run)
+echo "$OUT" | grep -q "rc=0 " || fail "a 502 article failed the whole sync: $OUT"
+echo "$OUT" | grep -q "not_downloaded=1" || fail "502 article not counted: $OUT"
+[ -f "$T/data/articles/bm302.html" ] && fail "502 article saved anyway"
+curl -s -XPOST "localhost:$PORT/_set" -d '{"bm302":{"_article_status":0}}' >/dev/null
+OUT=$(run)
+echo "$OUT" | grep -q "not_downloaded=0" || fail "502 article retry: $OUT"
+[ -s "$T/data/articles/bm302.html" ] || fail "502 article not downloaded on retry"
+
 echo "12. OAuth device flow"
 cfg ""
 ( sleep 2; curl -s -XPOST "localhost:$PORT/_approve" >/dev/null ) &

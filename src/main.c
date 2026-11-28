@@ -155,11 +155,14 @@ static void sync_finished(int rc, const sync_result* r)
 {
 	char ts[16];
 	app_clock(ts, sizeof(ts));
+	A.sync_note[0] = '\0';
 	if (rc == 0) {
 		free(A.st.last_sync);
 		A.st.last_sync = strdup(ts);
 		A.err[0]       = '\0';
 		A.synced_at    = time(NULL);
+		if (r->not_downloaded)
+			snprintf(A.sync_note, sizeof(A.sync_note), "%d not downloaded", r->not_downloaded);
 	} else {
 		snprintf(A.err, sizeof(A.err), "%s%s", r->error[0] ? r->error : "Sync didn't finish.",
 		         r->pending ? (r->pending == 1 ? " Your 1 change is saved and will go up next time."

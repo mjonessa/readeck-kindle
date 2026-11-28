@@ -643,8 +643,10 @@ static int fetch_item(ctx* c, rk_item* it)
 	int code = api_article(&c->api, it->id, path);
 	if (!code) return -1;
 	if (code != 200) {
+		/* one bad article (e.g. a proxy 502 on a huge page) shouldn't fail the whole sync: count it,
+		 * it's retried next time */
 		slog(c, "article %s: HTTP %d", it->id, code);
-		fail(c, "An article couldn't be downloaded (HTTP %d).", code);
+		if (!c->res->not_downloaded++) snprintf(c->res->dl_error, sizeof(c->res->dl_error), "HTTP %d", code);
 		return 0;
 	}
 	it->downloaded       = true;
@@ -820,7 +822,9 @@ int sync_fetch_one(const rk_config* cfg, rk_store* st, const char* tmp_dir, cons
 	int rc       = fetch_item(&c, it);
 	store_save(st);
 	if (rc || !it->downloaded) {
-		snprintf(err, errn, "%s", res.error[0] ? res.error : "Download failed.");
+		if (res.error[0]) snprintf(err, errn, "%s", res.error);
+		else if (res.dl_error[0]) snprintf(err, errn, "Readeck wouldn't send the article (%s).", res.dl_error);
+		else snprintf(err, errn, "Download failed.");
 		return -1;
 	}
 	return 0;

@@ -184,6 +184,8 @@ class H(BaseHTTPRequestHandler):
             if len(p) == 3:
                 return self._send(200, b)
             if p[3] == "article":
+                if b.get("_article_status"):  # test hook: a proxy that won't pass this article on
+                    return self._send(b["_article_status"], b"<html>Bad Gateway</html>", "text/html")
                 return self._send(200, ARTICLE.encode(), "text/html; charset=utf-8")
             if p[3] == "annotations":
                 return self._send(200, list(ANNOTATIONS.get(p[2], {}).values()))

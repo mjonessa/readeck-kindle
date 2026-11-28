@@ -195,9 +195,9 @@ void lib_draw(void)
 	rule_summary(&A.cfg, rule, sizeof(rule));
 	int pend = 0;
 	for (size_t i = 0; i < A.st.count; i++) pend += item_pending(&A.st.items[i]);
-	snprintf(info, sizeof(info), "%d on Kindle \xC2\xB7 %s%s%s%s", count_where(0), rule,
+	snprintf(info, sizeof(info), "%d on Kindle \xC2\xB7 %s%s%s%s%s%s", count_where(0), rule,
 	         A.st.last_sync ? " \xC2\xB7 synced " : "", A.st.last_sync ? A.st.last_sync : "",
-	         pend ? " \xC2\xB7 changes waiting" : "");
+	         pend ? " \xC2\xB7 changes waiting" : "", A.sync_note[0] ? " \xC2\xB7 " : "", A.sync_note);
 	app_clock(clk, sizeof(clk));
 	app_battery(bat, sizeof(bat));
 	snprintf(right, sizeof(right), "%s%s%s", clk, bat[0] ? " \xC2\xB7 " : "", bat);

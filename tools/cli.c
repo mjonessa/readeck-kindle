@@ -41,8 +41,8 @@ int main(int argc, char** argv)
 	if (!strcmp(cmd, "sync")) {
 		sync_result r;
 		rc = sync_run(&cfg, &st, tmp, getenv("RK_QUIET") ? NULL : cb, NULL, &r);
-		printf("rc=%d pushed=%d added=%d removed=%d downloaded=%d highlights=%d errors=%d pending=%d %s\n", rc,
-		       r.pushed, r.added, r.removed, r.downloaded, r.highlights, r.errors, r.pending, r.error);
+		printf("rc=%d pushed=%d added=%d removed=%d downloaded=%d highlights=%d errors=%d not_downloaded=%d pending=%d %s\n", rc,
+		       r.pushed, r.added, r.removed, r.downloaded, r.highlights, r.errors, r.not_downloaded, r.pending, r.error);
 		if (getenv("RK_DETAIL")) fputs(r.detail, stdout);
 	} else if (!strcmp(cmd, "list")) {
 		bool all = argc >= 4 && !strcmp(argv[3], "all");
