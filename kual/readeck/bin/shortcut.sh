@@ -3,7 +3,7 @@
 # Needs the jailbreak hotfix's scriptlet support (sh_integration), which lists .sh files in documents/.
 BASE="$(cd "$(dirname "$0")/.." && pwd)"
 DST=/mnt/us/documents/Readeck.sh
-say() { eips 0 2 "$1" >/dev/null 2>&1; }
+say() { eips 0 2 "$(printf '%-40s' "$1")" >/dev/null 2>&1; } # padded: wipes a longer earlier message
 
 if [ "$1" = remove ]; then
 	if [ -f "$DST" ]; then rm -f "$DST" && say "Readeck removed from the library"

@@ -128,4 +128,4 @@ Check `/tmp/readeck-kindle.log`, or KUAL → Readeck → Show last log.
 
 ## Licence
 
-GPL-3.0-or-later; FBInk is statically linked. The bundled DejaVu fonts are under their own licence (see `kual/readeck/fonts/LICENSE-DejaVu.txt`), and the QR code generator is MIT (`third_party/qrcodegen`).
+GPL-3.0-or-later; FBInk is statically linked. The bundled DejaVu fonts are under their own licence (see `kual/readeck/fonts/LICENSE-DejaVu.txt`), and the QR code generator is MIT (`third_party/qrcodegen`). The library icon (`kual/readeck/icon.png`) is the Readeck logo, © 2021 Olivier Meunier, AGPL-3.0-only, rendered in greyscale from Readeck's `web/media/logo-square.svg`.

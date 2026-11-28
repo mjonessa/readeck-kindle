@@ -1,6 +1,7 @@
 #!/bin/sh
 # Name: Readeck
 # Author: Readeck for Kindle
+# Icon: /mnt/us/extensions/readeck/icon.png
 # DontUseFBInk
 #
 # Library shortcut (a scriptlet: the jailbreak hotfix lists .sh files in /mnt/us/documents as books
