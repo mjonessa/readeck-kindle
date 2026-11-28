@@ -17,7 +17,10 @@ setting() { sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$BASE/config
 MODE="${FRAMEWORK_MODE:-$(setting framework_mode)}"
 [ -z "$MODE" ] && MODE=pause
 # RK_RELAUNCH=1: we're the new copy started by "Relaunch" after an in-app update. The stock UI is
-# still paused from the previous run (RK_SB says whether we stopped the statusbar), so skip pausing.
+# still paused from the previous run, so skip pausing.
+# Whether we stopped the statusbar is kept in a file, not a variable, so it survives the relaunch
+# (even into an older or newer launcher) and gets restored by whichever copy exits last.
+SBF=$TMPD/statusbar-stopped
 AGAIN=
 
 run() {
@@ -25,16 +28,14 @@ run() {
 	echo $$ >"$PIDF"
 	if [ -n "$RK_RELAUNCH" ]; then
 		echo "--- $(date) mode=$MODE (relaunched after an update)" >"$LOG"
-		SB="$RK_SB"
 	else
 		echo "--- $(date) mode=$MODE" >"$LOG"
 		sleep 1 # let KUAL close its menu
 		lipc-set-prop com.lab126.pillow disableEnablePillow disable 2>/dev/null
 		# FW 5.16+: the clock/battery bar is its own upstart job and keeps drawing over us otherwise
 		# (KOReader does the same; verified on FW 5.17.1)
-		SB=
 		if [ -f /etc/upstart/statusbar.conf ] && status statusbar 2>/dev/null | grep -q running; then
-			stop statusbar >/dev/null 2>&1 && SB=1
+			stop statusbar >/dev/null 2>&1 && : >"$SBF"
 		fi
 		case "$MODE" in
 			pause) killall -STOP awesome 2>/dev/null ;;
@@ -59,7 +60,7 @@ run() {
 		pause) killall -CONT awesome 2>/dev/null ;;
 		stop) start lab126_gui >/dev/null 2>&1 ;;
 	esac
-	[ -n "$SB" ] && start statusbar >/dev/null 2>&1
+	if [ -f "$SBF" ]; then start statusbar >/dev/null 2>&1; rm -f "$SBF"; fi
 	lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null
 	if [ -f "$TMPD/exit-home" ]; then
 		lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null
@@ -87,6 +88,6 @@ run
 # mid-run
 if [ -n "$AGAIN" ]; then
 	[ -s "$BASE/bin/readeck.sh.new" ] && mv -f "$BASE/bin/readeck.sh.new" "$BASE/bin/readeck.sh"
-	exec env RK_RELAUNCH=1 RK_SB="$SB" sh "$BASE/bin/readeck.sh" --fg
+	exec env RK_RELAUNCH=1 sh "$BASE/bin/readeck.sh" --fg
 fi
 if [ -s "$BASE/bin/readeck.sh.new" ]; then exec mv -f "$BASE/bin/readeck.sh.new" "$BASE/bin/readeck.sh"; fi
