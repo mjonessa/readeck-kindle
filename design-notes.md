@@ -2,8 +2,6 @@
 
 Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Standalone KUAL app in C (~8,400 lines), rendering with FBInk.
 
-UX mockups (Design canvas, 17 screens): https://claude.ai/artifact/8HwSugfxHurGuxqh4D4ig5
-
 ## Architecture
 - **Runtime:** standalone KUAL app. The stock UI is paused by SIGSTOPping its window manager, `awesome` (`framework_mode=pause`, as KOReader does on FW 5.x; stopping `cvm` instead makes powerd ignore the power button), or `stop`/`start lab126_gui` as a fallback.
 - **HTTP:** fork/exec the device's curl, with config on stdin. It captures the `Total-Count` header and turns curl exit codes into plain-language errors.
