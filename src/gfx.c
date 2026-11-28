@@ -123,13 +123,16 @@ int gfx_load_fonts(const char* const reg[4], const char* mono)
 int gfx_set_rotation(int rotation)
 {
 	if (rotation == G.rotation) return 0;
-	/* native portrait on Kindle is FB_ROTATE_UR (0); landscape = clockwise */
-	/* landscape = the portrait rotation turned a quarter clockwise, in native terms */
+	/* landscape = portrait + 3 in the driver's numbering; which physical way that turns is read back below */
 	uint32_t rota = rotation ? (portrait_rota + 3) % 4 : portrait_rota;
 	int      rc   = fbink_set_fb_info(fbfd, rota, KEEP_CURRENT_BITDEPTH, KEEP_CURRENT_GRAYSCALE, &base);
 	if (rc < 0) return -1;
 	fbink_get_state(&base, &state);
 	G.rotation = rotation;
+	/* Linux numbering (0 up, 1 CW, 2 upside down, 3 CCW): the turn is the difference from portrait.
+	 * The Oasis 3 reports 0 in portrait and 3 here, i.e. a quarter counter-clockwise; other Kindles
+	 * start elsewhere, so don't assume. Touch mapping follows this. */
+	G.turn     = (int) ((state.current_rota + 4 - portrait_rota) % 4);
 	G.W        = (int) state.screen_width;
 	G.H        = (int) state.screen_height;
 	if (rotation && G.W < G.H) { int t = G.W; G.W = G.H; G.H = t; } /* fake fb / odd drivers */

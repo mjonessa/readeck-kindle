@@ -32,6 +32,7 @@ static int           max_x, max_y;
 static bool          swap_xy, mirror_x, mirror_y;
 static int           nat_w = 1264, nat_h = 1680, rot;
 static bool          keys_swapped;
+static bool          touch_log; /* RK_TOUCH_LOG=1: log every mapped touch (checking a new device) */
 static FILE*         power;
 static pid_t         power_pid = -1;
 static int           extra_fd = -1;
@@ -161,6 +162,7 @@ void input_close(void)
 
 void input_set_geometry(int native_w, int native_h, int rotation, bool swap_keys)
 {
+	touch_log    = getenv("RK_TOUCH_LOG") != NULL;
 	nat_w        = native_w;
 	nat_h        = native_h;
 	rot          = rotation;
@@ -179,13 +181,13 @@ static void map(int ax, int ay, int* ox, int* oy)
 	if (my > 0 && my + 1 != nat_h) ay = (int) ((long) ay * nat_h / (my + 1));
 	if (mirror_x) ax = nat_w - 1 - ax;
 	if (mirror_y) ay = nat_h - 1 - ay;
-	if (rot) { /* landscape, rotated a quarter clockwise */
-		*ox = ay;
-		*oy = nat_w - 1 - ax;
-	} else {
-		*ox = ax;
-		*oy = ay;
+	switch (rot) { /* native portrait -> the turned picture (Linux fb rotation semantics) */
+	case 1: *ox = ay; *oy = nat_w - 1 - ax; break;               /* quarter clockwise: top along the right edge */
+	case 2: *ox = nat_w - 1 - ax; *oy = nat_h - 1 - ay; break;   /* upside down */
+	case 3: *ox = nat_h - 1 - ay; *oy = ax; break;               /* quarter counter-clockwise: top along the left edge */
+	default: *ox = ax; *oy = ay; break;
 	}
+	if (touch_log) fprintf(stderr, "readeck: touch native %d,%d turn %d -> %d,%d\n", ax, ay, rot, *ox, *oy);
 }
 
 static in_event script_event(void)

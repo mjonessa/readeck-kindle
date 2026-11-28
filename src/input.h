@@ -34,7 +34,7 @@ typedef struct {
 
 int      input_open(void);
 void     input_close(void);
-void     input_set_geometry(int native_w, int native_h, int rotation, bool swap_keys);
+void     input_set_geometry(int native_w, int native_h, int turn, bool swap_keys); /* turn: as G.turn */
 void     input_watch_fd(int fd);  /* -1 clears */
 void     input_watch_sync(int fd); /* background sync pipe, -1 clears; scripts wait for it to finish */
 in_event input_wait(int timeout_ms); /* -1 = forever */

@@ -13,6 +13,7 @@ typedef struct {
 	int  dpi;
 	int  native_w, native_h;
 	int  rotation; /* 0 portrait, 1 landscape */
+	int  turn;     /* how the driver turned the picture from portrait: 0, 1 = quarter clockwise, 2, 3 = quarter counter-clockwise */
 	bool dark;
 	bool hw_invert;
 } gfx_info;

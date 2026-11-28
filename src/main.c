@@ -138,9 +138,9 @@ void app_apply_reading_settings(void)
 	int want = A.cfg.orient == ORIENT_LANDSCAPE ? 1 : 0;
 	if (want != G.rotation) {
 		gfx_set_rotation(want);
-		input_set_geometry(G.native_w, G.native_h, G.rotation, A.cfg.swap_page_keys);
+		input_set_geometry(G.native_w, G.native_h, G.turn, A.cfg.swap_page_keys);
 	}
-	input_set_geometry(G.native_w, G.native_h, G.rotation, A.cfg.swap_page_keys);
+	input_set_geometry(G.native_w, G.native_h, G.turn, A.cfg.swap_page_keys);
 	gfx_set_dark(A.cfg.dark);
 	ui_set_scale();
 	load_fonts();
