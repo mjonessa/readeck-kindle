@@ -70,7 +70,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - background sync while the Kindle sleeps (experimental);
   - Wi-Fi off after a sync;
   - where Exit takes you;
-  - **Check for update**: installs the latest [GitHub release](https://github.com/mjonessa/readeck-kindle/releases) over Wi-Fi, keeping your library and settings. It takes effect when you exit and reopen Readeck. Release builds check the repo they were built from; `update_repo` in config.ini overrides it.
+  - **Check for update**: installs the latest [GitHub release](https://github.com/mjonessa/readeck-kindle/releases) over Wi-Fi, keeping your library and settings. Once it's installed the button becomes **Relaunch**, which restarts Readeck on the new version. Release builds check the repo they were built from; `update_repo` in config.ini overrides it.
 - **Errors** are shown on screen in plain words, with Retry, Details (the log) and Dismiss.
 
 ## Install
@@ -82,7 +82,7 @@ You need a jailbroken Kindle on FW 5.16.3+ with KUAL (see [Kindle Modding](https
 3. KUAL → Readeck → **Open Readeck**. The first launch opens the Server screen.
 4. Optional: KUAL → Readeck → **Add to library** puts a "Readeck" item in the Kindle library, so you can open the app without going through KUAL. It's a scriptlet (`documents/Readeck.sh`), so it needs the jailbreak hotfix's scriptlet support. **Remove from library** takes it away again.
 
-To update later: **Settings → Device → Check for update**, then Exit and reopen.
+To update later: **Settings → Device → Check for update**, then **Relaunch**. (Coming from v0.4.4 or older, which have no Relaunch button, Exit and reopen once instead.)
 
 `config.ini` is optional: see `config.ini.example`. Settings changed in the app are kept in `data/settings.json` and win over `config.ini`. The token lives in `data/token` (mode 0600). Your library is `data/library.json`; each save keeps the previous copy as `library.json.bak`.
 
@@ -113,7 +113,7 @@ make host      # desktop build of everything
 ```
 
 `.github/workflows/build.yml` runs the tests and builds the zip on GitHub Actions.
-Pushing a `v*` tag (e.g. `git tag v0.4.4 && git push origin v0.4.4`) also publishes a GitHub release with the zip, which **Device settings → Check for update** installs. Release builds get their version from the tag (`RK_VERSION`); other builds report "dev".
+Pushing a `v*` tag (e.g. `git tag v0.4.6 && git push origin v0.4.6`) also publishes a GitHub release with the zip, which **Device settings → Check for update** installs. Release builds get their version from the tag (`RK_VERSION`); other builds report "dev".
 
 ### How the host tests work
 
