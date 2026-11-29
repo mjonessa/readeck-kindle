@@ -6,13 +6,14 @@
 #   make host      native build: app (runs on a fake framebuffer), CLI, typesetter check
 #   make test      sync tests against the mock server (ASan/UBSan)
 #   make ui-test   drives the real app on a fake Oasis screen, writes screenshots to build/shots
+#   make real-test sync tests against a real Readeck in Docker (READECK_IMAGE= to pick a version)
 
 CROSS_TC   ?= arm-kindlehf-linux-gnueabihf
 FBINK_DIR  ?= third_party/FBInk
 FBINK_REV  ?= bab62e9
 CORE := src/json.c src/http.c src/store.c src/sync.c src/config.c src/html.c src/api.c
 APP  := src/main.c src/screens_lib.c src/screens_settings.c src/screens_reader.c src/ui.c src/gfx.c src/input.c \
-        src/device.c src/setupd.c src/typeset.c third_party/qrcodegen/qrcodegen.c
+        src/device.c src/setupd.c src/typeset.c src/sha256.c third_party/qrcodegen/qrcodegen.c
 CFLAGS ?= -O2
 CFLAGS += -std=gnu11 -Wall -Wextra -Wno-format-truncation
 # GCC-only; Apple clang (macOS 'gcc') warns on it
@@ -23,7 +24,7 @@ CFLAGS += $(if $(RK_VERSION),-DRK_VERSION='"$(RK_VERSION)"') $(if $(RK_UPDATE_RE
 KINDLE_CFLAGS := -march=armv7-a -mtune=cortex-a9 -mfpu=neon -mfloat-abi=hard -mthumb
 SAN := -fsanitize=address,undefined
 
-.PHONY: all kindle host test ui-test dist clean linux-only
+.PHONY: all kindle host test ui-test real-test dist clean linux-only
 
 linux-only:
 	@[ "$$(uname)" = Linux ] || { echo "ui-test needs Linux (LD_PRELOAD framebuffer shim); it runs in CI"; exit 1; }
@@ -59,7 +60,8 @@ dist: kindle
 	cp -r kual/readeck build/dist/readeck
 	cp build/kindle/readeck build/kindle/rk-cli build/dist/readeck/bin/
 	cd build/dist && zip -qr ../../dist/readeck-kindle.zip readeck
-	@echo "-> dist/readeck-kindle.zip"
+	cd dist && sha256sum readeck-kindle.zip >readeck-kindle.sha256 2>/dev/null || shasum -a 256 readeck-kindle.zip >readeck-kindle.sha256
+	@echo "-> dist/readeck-kindle.zip (+ readeck-kindle.sha256, which in-app updates check)"
 
 host: build/host/libfbink.a
 	gcc $(CFLAGS) -g -I$(FBINK_DIR) -o build/host/readeck $(APP) $(CORE) build/host/libfbink.a -lm -ldl
@@ -71,6 +73,11 @@ test:
 	mkdir -p build
 	gcc $(CFLAGS) -g $(SAN) -o build/rk-cli-asan tools/cli.c $(CORE) -lm
 	sh tools/test_sync.sh build/rk-cli-asan
+
+real-test:
+	mkdir -p build
+	gcc $(CFLAGS) -g $(SAN) -o build/rk-cli-asan tools/cli.c $(CORE) -lm
+	sh tools/test_readeck.sh build/rk-cli-asan
 
 ui-test: linux-only build/host/libfbink.a
 	mkdir -p build/host

@@ -34,6 +34,7 @@ void config_defaults(rk_config* c, const char* base)
 	c->show_end_screen = true;
 	c->sort            = SORT_ADDED_DESC;
 	c->font            = FONT_SERIF;
+	snprintf(c->kindle_fonts_dir, sizeof(c->kindle_fonts_dir), "/usr/java/lib/fonts");
 	c->font_size_pt    = 11;
 	c->spacing         = SPACING_NORMAL;
 	c->margins         = MARGIN_NORMAL;
@@ -93,7 +94,7 @@ static const char* const POOLS[]    = { "unread", "reading", "all" };
 static const char* const SHUFFLES[] = { "sync", "daily", "never" };
 static const char* const FINISHES[] = { "archive", "read", "none" };
 static const char* const SORTS[]    = { "added_desc", "added_asc", "len_asc", "len_desc", "progress", "site", "title", "shuffle" };
-static const char* const FONTS[]    = { "serif", "sans", "own" };
+static const char* const FONTS[]    = { "serif", "sans", "own", "kindle" };
 static const char* const SPACINGS[] = { "tight", "normal", "loose" };
 static const char* const MARGINS[]  = { "narrow", "normal", "wide" };
 static const char* const ORIENTS[]  = { "portrait", "landscape", "auto" };
@@ -120,7 +121,7 @@ typedef struct {
 #include <stddef.h>
 static const field FIELDS[] = {
 	F_STR(server, true),        F_STR(ca_bundle, false),    F_STR(curl, false),       F_STR(update_repo, false),
-	F_STR(data_dir, false),     F_STR(own_font, true),      F_ENUM(rule, RULES),      F_INT(rule_count, true),
+	F_STR(data_dir, false),     F_STR(own_font, true),      F_STR(kindle_font, true), F_STR(kindle_fonts_dir, false),      F_ENUM(rule, RULES),      F_INT(rule_count, true),
 	F_ENUM(pool, POOLS),        F_STR(rule_label, true),    F_STR(rule_collection, true), F_STR(rule_collection_name, true),
 	F_INT(sync_open_after_min, true),    F_BOOL(rule_favs, true),  F_ENUM(shuffle, SHUFFLES),
 	F_BOOL(sync_on_start, true), F_BOOL(sync_on_exit, true), F_INT(max_articles, false), F_BOOL(download_images, true),

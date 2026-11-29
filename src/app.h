@@ -38,9 +38,12 @@ typedef enum {
 	OV_SELECT,      /* highlight toolbar */
 	OV_KEYBOARD,    /* note editor in the reader */
 	OV_COLLECTION,  /* pick a Readeck collection for the sync rule */
+	OV_INPUT,       /* Browse: type a search or a link to save */
+	OV_FONT,        /* reader: pick a font (DejaVu, the Kindle's, My fonts) */
 } overlay_id;
 
 enum { LABEL_FOR_RULE = 1, LABEL_FOR_BROWSE, LABEL_FOR_ITEM, LABEL_FOR_LIBRARY };
+enum { INPUT_SEARCH = 1, INPUT_LINK };
 
 typedef struct {
 	rk_config cfg;
@@ -79,6 +82,9 @@ typedef struct {
 	long      br_total;
 	jval*     br_items;
 	char      br_msg[200];
+	char      br_search[200]; /* full-text search, "" none */
+	char      input[600];     /* OV_INPUT text */
+	int       input_for;      /* INPUT_SEARCH or INPUT_LINK */
 
 	/* collections (sync settings) */
 	jval*     colls;
@@ -129,6 +135,7 @@ enum {
 	A_LABELS_BACK = 200, A_LABELS_FAVS, A_LABELS_PICK,
 	/* browse */
 	A_BR_BACK = 300, A_BR_TAB, A_BR_SORT, A_BR_LABEL, A_BR_FAVS, A_BR_GET, A_BR_GET_PAGE, A_BR_PREV, A_BR_NEXT, A_BR_RETRY,
+	A_BR_SEARCH, A_BR_CLEAR_SEARCH, A_BR_SAVE_LINK, A_IN_GO, A_IN_CANCEL,
 	/* sync settings */
 	A_SS_BACK = 400, A_SS_DEVICE, A_SS_MODE, A_SS_DEC, A_SS_INC, A_SS_POOL, A_SS_LABEL, A_SS_FAVS, A_SS_SHUFFLE,
 	A_SS_FINISH, A_SS_ENDSCREEN, A_SS_ONOPEN, A_SS_ONEXIT, A_SS_SYNCNOW, A_SS_IMAGES, A_SS_COLL, A_COLL_PICK, A_COLL_NONE,
@@ -138,7 +145,7 @@ enum {
 	A_SV_BACK = 600, A_SV_FOCUS, A_SV_CONNECT, A_SV_TOGGLE_TOKEN, A_SV_CANCEL, A_SV_KEY, A_SV_SIGNOUT,
 	/* reader */
 	A_RD_LIBRARY = 700, A_RD_CONTENTS, A_RD_TEXT, A_RD_LIGHT, A_RD_FINISH, A_RD_ARCHIVE, A_RD_SLIDER, A_RD_START,
-	A_TX_ROW, A_TX_DONE, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
+	A_TX_ROW, A_TX_DONE, A_FONT_PICK, A_FONT_BACK, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
 	A_SEL_COLOR, A_SEL_SAVE, A_SEL_NOTE, A_SEL_CANCEL, A_SEL_REMOVE,
 	A_CT_BACK, A_CT_TAB, A_CT_GO, A_CT_GOTO, A_CT_PREV, A_CT_NEXT,
 	A_END_ARCHIVE, A_END_READ, A_END_LEAVE, A_END_FAV, A_END_BACK, A_END_NEXT,
@@ -158,6 +165,8 @@ void app_apply_reading_settings(void);
 int  app_body_px(void);
 void app_clock(char* out, size_t n);
 void app_battery(char* out, size_t n);
+int  app_kindle_fonts(const char** names, int max); /* Kindle font families present on this device */
+bool app_has_own_font(void);                       /* a font in fonts/own/ (or own_font) */
 
 /* screens_lib.c */
 void lib_draw(void);
@@ -186,6 +195,7 @@ void server_tick(void);
 void server_fd(void);
 void keyboard_draw(int y, int h);
 void keyboard_type(char* buf, size_t n, int key);
+bool keyboard_is_enter(int key); /* the keyboard's Next/Go key */
 
 /* screens_reader.c */
 void reader_open(rk_item* it);

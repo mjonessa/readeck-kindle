@@ -1,76 +1,98 @@
-# Readeck Kindle Native — design notes (v0.3 built, 2026-11-28)
+# Readeck for Kindle — design notes
 
-Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Standalone KUAL app in C (~8,400 lines), rendering with FBInk.
+How it works inside, for whoever changes it next. What it does, how to install and build it, and what's been tested on a real Kindle are in the [README](README.md); this file doesn't repeat them.
 
-## Architecture
-- **Runtime:** standalone KUAL app. The stock UI is paused by SIGSTOPping its window manager, `awesome` (`framework_mode=pause`, as KOReader does on FW 5.x; stopping `cvm` instead makes powerd ignore the power button), or `stop`/`start lab126_gui` as a fallback.
-- **HTTP:** fork/exec the device's curl, with config on stdin. It captures the `Total-Count` header and turns curl exit codes into plain-language errors.
-- **Sync:**
-  1. push: progress, archive, favourite, labels, highlights;
-  2. collection (optional): read the chosen Readeck collection's filters and list its members;
-  3. pull:
-     - incremental via `GET /api/bookmarks/sync?since=` (updates fetched by id in chunks of 50, deletes applied);
-     - full pull of all unarchived metadata when there's no `since`, the server lacks the route (404/405 → remembered), or the last full pull is over 7 days old;
-  4. rule: keep = rule pick (from the collection's members if one is set) ∪ pinned ∪ in progress ∪ pending changes, minus anything excluded by hand;
-  5. fetch: HTML, images and annotations.
-  - Local changes win over older server values.
-  - Sync on open runs only if the last sync is older than `sync_open_after_min` (default 60).
-- **Typesetting:** our own, on top of FBInk.
-  - Words are measured with `compute_only` and cached.
-  - Greedy line breaking, justification, line spacing, 1–2 columns, keep-with-next for headings.
-  - Every word's box is stored for hit-testing.
-  - Text is drawn a run per line, or word by word when justified.
-- **Highlights:** stored with Readeck selectors.
-  - The HTML parser keeps the element path (`section/p[7]`) and the DOM text offset (UTF-16 units) for each byte, so selections map to `start_selector`/`start_offset`.
-  - Matching treats `p` and `p[1]` as equal.
-  - Colours are yellow/red/blue/green as grey patterns, plus "Line" (Readeck's `none`), which is drawn as an underline only.
-- **Auth:** OAuth device flow, all with JSON bodies, as harbour-readeck does:
+Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Standalone KUAL app in C, rendering with FBInk.
+
+## Runtime
+- **Launcher** (`bin/readeck.sh`): detaches from KUAL, then pauses the stock UI. By default it SIGSTOPs the window manager, `awesome`, as KOReader does on FW 5.x. It doesn't pause the framework (`cvm`): powerd asks it before sleeping, so a stopped `cvm` makes the Kindle ignore the power button. It also stops the `statusbar` job (FW 5.16+ draws the clock over us otherwise) and records that in a file, so whichever launcher exits last restarts it, even across a Relaunch into a newer launcher. `framework_mode = stop` stops and restarts `lab126_gui` instead.
+- **Input**: the touchscreen and page keys are grabbed. A device with `KEY_POWER` is never grabbed: grabbing it hides the power button from powerd. Sleep and wake come from `lipc-wait-event com.lab126.powerd`. The accelerometer (Oasis 3: `bma_interrupt`) is grabbed too: EV_ABS/ABS_PRESSURE carries an orientation code, measured on the device as 15 upright (page buttons on the right), 17 buttons at the bottom, 16 upside down, 18 buttons at the top. Without the grab, the paused stock UI's Xorg still reads it and turns and repaints its own toolbar (the search bar) over ours.
+- **Rotation**: `gfx_set_turn()` asks FBInk for a quarter turn, reads back the rotation the driver reports, and tries the other quarters until the reported turn matches the one wanted (drivers number them differently). Touch mapping and the page-key order follow the reported turn. Fixed landscape keeps the original behaviour: portrait + 3 in the driver's numbering.
+- **Fonts**: the interface is always DejaVu (Sans when that's the font choice, else Serif), plus DejaVu Sans Mono for code; Serif lacks ★☆✓⌫, so the UI draws those with the mono face. Article text (`TX_BODY`, set by the typesetter on everything but code) uses a separate FBInk font set: the chosen DejaVu face, "My fonts", or one of the Kindle's families from `/usr/java/lib/fonts`, loaded in place and never shipped. They stay out of the interface because they lack symbols it draws (none has ⇧⌫; Palatino, Baskerville and OpenDyslexic lack ▾★☆✓).
+- **Runs vs boxes**: the layout adds up whole-pixel word widths, but an unjustified line is drawn one run (same-style words) at a time, each as one string at the font's exact sub-pixel advances. Left alone, a run ends a few pixels from where its boxes say and squeezes or widens the gap before the next run (an italic word, a link). So on lines with more than one run, the typesetter measures each run as drawn and moves what follows to match, spreading the boxes inside the run so highlights and taps stay under their words (`align_runs`). One-style lines need no extra measuring. The same rounding can still let a long line run a few pixels into the right margin.
+- **Battery**: read through lipc, cached for 60 s and refreshed on wake.
+
+## HTTP
+- The device's curl does the HTTP, with its config on stdin: the token never appears in the process list. TLS and CA handling stay out of our binary.
+- Each request writes to `<dest>.part` and renames it on success, so a failed download never replaces a good article. On Linux, curl gets `PR_SET_PDEATHSIG`: if we're killed mid-download, curl dies too instead of finishing into a file nobody owns. A sync also deletes leftover `*.part` files when it starts.
+- Captured headers: `Total-Count` (paging) and `Bookmark-Id` (saving a link). Curl exit codes become plain-language errors.
+
+## Library and locking
+- `data/library.json` holds metadata and local state; articles are in `data/articles/<id>.html`, images in `data/img/<id>/`, highlights in `data/hl/<id>.json`.
+- Saves are atomic (temp file, fsync, rename) and keep the previous copy as `library.json.bak`. An unreadable library (cut short by a hard restart) is set aside as `.bad` and the backup is loaded.
+- **One writer at a time**: `store_lock()` takes `flock` on `data/.lock`. The app holds it for its whole run. `rk-cli` (KUAL "Sync in background", the background-sync helper) takes it for each command: `sync` skips if it can't (`rc=-3 busy`), other commands wait up to 30 s. The app waits for a running `rk-cli` sync at startup (up to 10 min, with a message) rather than load a library that's about to be replaced. The app's own background sync is a forked child, so it shares the app's lock.
+
+## Sync
+1. push: progress, archive, favourite, labels, highlights;
+2. collection (optional): read the chosen Readeck collection's filters and list its members;
+3. pull:
+   - incremental via `GET /api/bookmarks/sync?since=` (updates fetched by id in chunks of 50, deletes applied);
+   - full pull of all unarchived metadata when there's no `since`, the server lacks the route (404/405 → remembered), or the last full pull is over 7 days old;
+4. rule: keep = rule pick (from the collection's members if one is set) ∪ pinned ∪ in progress ∪ pending changes, minus anything excluded by hand;
+5. fetch: HTML, images and annotations.
+
+- Local changes win over older server values.
+- Sync on open runs only if the last sync is older than `sync_open_after_min` (default 60).
+- **In the app**, a full sync runs in a forked child with a copy of the library. The child saves `library.sync.json` and reports progress down a pipe. The parent then loads that, re-applies whatever the reader changed meanwhile (compared against a snapshot taken at fork), and swaps it in.
+
+## Typesetting
+- Our own, on top of FBInk.
+- Words are measured with `compute_only` and cached.
+- Greedy line breaking, justification, line spacing, 1–2 columns, keep-with-next for headings.
+- Every word's box is stored for hit-testing.
+- Text is drawn a run per line, or word by word when justified.
+
+## Highlights
+- Stored with Readeck selectors. The HTML parser keeps the element path (`section/p[7]`) and the DOM text offset (UTF-16 units) for each byte, so a selection maps to `start_selector`/`start_offset`.
+- Matching treats `p` and `p[1]` as equal.
+- Colours are yellow/red/blue/green as grey patterns, plus "Line" (Readeck's `none`), which is drawn as an underline only.
+
+## Sign-in and the phone setup page
+- OAuth device flow, all with JSON bodies, as harbour-readeck does:
   - `POST /api/oauth/client` (grant type `device_code`);
   - `POST /api/oauth/device` (scope `bookmarks:read bookmarks:write profile:read`);
   - poll `POST /api/oauth/token` until 201.
-  - API-token fallback is checked against `/api/profile`.
-  - The phone setup page (:8080) requires a 4-digit PIN shown on the Kindle; a wrong PIN gets 403 and changes nothing.
-- **Settings:** `config.ini` (optional) plus `data/settings.json`, which the app writes and which wins. The token is in `data/token` (0600).
-- **Fonts:** DejaVu Serif and Sans, plus DejaVu Sans Mono for code. The Serif face lacks ★☆✓⌫, so the UI draws those with the mono face.
-- **Battery:** read through lipc, cached for 60 s and refreshed on wake.
+- The API-token fallback is checked against `/api/profile`. The token is in `data/token` (0600).
+- The phone setup page (`:8080`, only while the Server screen is open) requires the 4-digit code shown on the Kindle; a wrong code gets 403 and changes nothing. It serves one connection at a time, reading whatever has arrived each time the socket is readable, so a slow or idle phone never holds up the screen. A connection that hasn't sent its request within 5 s is dropped.
+
+## Settings
+- `config.ini` (optional) plus `data/settings.json`, which the app writes and which wins.
+
+## Updates
+- **Check for update** reads the repo's latest GitHub release. It only installs a newer version (numeric compare; "dev" builds take any release). It needs both `readeck-kindle.zip` and `readeck-kindle.sha256`, and installs only if the SHA-256 matches. The checksum file's name mustn't contain ".zip": v0.5.0 and older install the last asset whose name does.
+- `bin/apply-update.sh` unpacks to a staging folder and checks it's a Readeck build. It copies the current version to `.previous/` and removes files the new version doesn't ship, then copies the new one in. `data/`, `config.ini` and `fonts/own/` are never touched. The running binary and launcher are staged as `*.new`, which the launcher swaps in on exit or on **Relaunch**. If the copy fails, `.previous/` is put back.
+- KUAL **Undo last update** (`bin/rollback.sh`) restores `.previous/`. It runs from a copy in `/tmp`, because it replaces itself.
+
+## Background sync (experimental)
+- `bin/scheduler.sh` asks powerd to wake the Kindle at the next slot (nightly 03:00, or every 6 h) with `rtcWakeup`. On that wake it turns Wi-Fi on, runs `rk-cli sync` and turns Wi-Fi off again. It skips while the app is open.
+- The launcher starts it when the app exits. While it's switched on, `bin/bootjob.sh` also installs `/etc/upstart/readeck-sync.conf` (`start on started lab126_gui`), which starts it at boot. The helper is the job's main process (`exec`): upstart (0.6.6 on FW 5.17) kills whatever a finished task leaves running. Installing remounts the root filesystem read-write for the one file (`mntroot rw`/`ro`). Switching background sync Off removes the job. The job checks that the extension and the setting are still there, so a leftover job after deleting the extension does nothing.
 
 ## Readeck API used
 - `GET /api/info`, `GET /api/profile`
 - `GET /api/bookmarks?is_archived=&is_marked=&labels=&sort=±created&limit=&offset=&id=…&search=` (plus collection filter keys)
-- `GET /api/bookmarks/sync?since=ISO` → `[{id, time, type: update|delete}]` (behaviour taken from the Android client)
+- `POST /api/bookmarks {url}` → 202 with `Bookmark-Id`; the bookmark's `state` is 2 while Readeck is still fetching it
+- `GET /api/bookmarks/sync?since=ISO` → `[{id, time, type: update|delete}]`
 - `GET /api/bookmarks/collections`, `GET /api/bookmarks/collections/{id}`. Filter fields (search, title, author, site, type, labels, is_marked, is_archived, range_start, range_end, read_status) are passed on to the list query, whether at the top level or under `filters`.
 - `GET/PATCH /api/bookmarks/{id}`; PATCH fields: `read_progress`, `is_archived`, `is_marked`, `add_labels`, `remove_labels`
 - `GET /api/bookmarks/{id}/article`; images come from the article's `<img src>`
 - `GET/POST /api/bookmarks/{id}/annotations`, `PATCH/DELETE /api/bookmarks/{id}/annotations/{aid}`
 
 ## Testing
-- `make test`: 16 sync scenarios against a Python mock, under ASan/UBSan:
-  - rules (newest, oldest, random reshuffle, favourites, label);
-  - pinning and exclusion;
-  - progress, archive, favourites and labels;
+- `make test`: sync scenarios against `tools/mock_readeck.py`, under ASan/UBSan. They cover:
+  - rules, pinning and exclusion;
+  - two-way state and highlights;
   - offline queueing and conflicts;
-  - highlights push, pull and delete;
-  - Browse "Get" of an archived article;
-  - OAuth;
-  - a bad token;
-  - incremental sync (no re-listing), fallback when the sync route is missing, and collections.
-- `make ui-test`: the real app on a fake 1264×1680 framebuffer (`tools/fakefb.c`, an LD_PRELOAD shim), driven by `RK_SCRIPT`. It takes 20 screenshots, and checks that:
-  - a highlight reaches the server;
-  - the approval sign-in stores a token;
-  - the phone setup page rejects a wrong PIN and accepts the right one;
-  - a collection pick is saved.
+  - incremental sync and its fallback;
+  - collections, OAuth and bad tokens;
+  - a broken `library.json`;
+  - the library lock;
+  - a sync killed halfway;
+  - saving links and searching;
+  - the updater and undo scripts;
+  - the boot-job script.
+- `make real-test`: the main scenarios against a real Readeck in Docker (`tools/test_readeck.sh`). It covers saving links, a first sync with images, pushing every kind of change (highlight included), incremental pull, server deletes, a collection as the source, and OAuth approved through Readeck's own web page. CI runs it on every push and weekly against the latest image.
+- `make ui-test`: the real app on a fake 1264×1680 framebuffer (`tools/fakefb.c`, an LD_PRELOAD shim), driven by `RK_SCRIPT`, with screenshots in `build/shots/`.
 
-## Still needs a real device
-- Touch mapping (landscape especially) and page-key codes.
-- Framework pause/resume and the "where I came from" exit.
-- Power events and the sleep screen.
-- lipc names: `flIntensity`, `currentAmberLevel`, `battLevel`, `rtcWakeup`.
-- Hardware night mode.
-- `iptables` for port 8080.
-- Background sync is experimental.
-- Collections and `/api/bookmarks/sync` are only tested against the mock, not a real Readeck.
-
-## Next ideas (not started)
-- Test against a real Readeck server in Docker.
-- Search in Browse, saving links, picture bookmarks.
-- Auto-rotate (the accelerometer isn't read).
+## Ideas not started
+- Picture bookmarks.
+- Searching the library on the Kindle (offline).

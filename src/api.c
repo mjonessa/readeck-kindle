@@ -166,6 +166,19 @@ int api_patch(api_ctx* a, const char* id, const char* body)
 	return call(a, "PATCH", p, body, NULL, NULL, NULL);
 }
 
+int api_save_link(api_ctx* a, const char* url, char* id, size_t n)
+{
+	sbuf b;
+	sb_init(&b);
+	sb_puts(&b, "{\"url\":");
+	sb_json_str(&b, url);
+	sb_puts(&b, "}");
+	int st = call(a, "POST", "/api/bookmarks", b.s, NULL, NULL, NULL);
+	sb_free(&b);
+	if (id && n) snprintf(id, n, "%s", a->last.bookmark_id);
+	return st;
+}
+
 int api_article(api_ctx* a, const char* id, const char* out)
 {
 	char p[200];

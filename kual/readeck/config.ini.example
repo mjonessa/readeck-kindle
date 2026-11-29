@@ -21,13 +21,15 @@
 # show_end_screen = true
 
 # Reading
-# font = serif            # serif | sans | own (fonts/own/*.ttf)
+# font = serif            # serif | sans | own (fonts/own/*.ttf) | kindle (one of the Kindle's own, below)
+# kindle_font = Bookerly   # Bookerly, Caecilia, Palatino, Baskerville, Helvetica, Futura, Amazon Ember, OpenDyslexic
+# kindle_fonts_dir = /usr/java/lib/fonts
 # font_size_pt = 11
 # spacing = normal        # tight | normal | loose
 # margins = normal        # narrow | normal | wide
 # justify = false
 # dark = false
-# orient = portrait       # portrait | landscape
+# orient = portrait       # portrait | landscape | auto (follows the accelerometer, Oasis)
 # landscape_cols = 2
 # swap_page_keys = false
 

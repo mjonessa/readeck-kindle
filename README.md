@@ -9,6 +9,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
 ### Sync
 - **Collections**: pick one of your Readeck collections (saved searches) as the source. Its filters decide what's eligible, and you edit them in Readeck. Pick, how many and reshuffle still apply.
 - **In the background**: a sync never blocks the app. Keep reading, turning pages and highlighting while it runs; progress shows in the library's status line. Anything you change meanwhile is kept when the sync finishes.
+- **One writer at a time**: the app and the background-sync helper never write the library at the same time. A background sync skips while Readeck is open, and opening Readeck mid-sync waits for that sync to finish ("Waiting for the background sync to finish…").
 - **Incremental sync**: after the first full sync, the app asks Readeck only for what changed (`/api/bookmarks/sync`). It falls back to a full pull on servers without that route, and does a full pull at least weekly.
 - **Sync rule** — decides what's kept on the Kindle out of your whole library:
   - newest, oldest or random *N*, or all;
@@ -32,9 +33,11 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - code blocks in DejaVu Sans Mono;
   - images with captions;
   - justified text;
-  - line spacing, margins, and serif, sans or your own fonts;
+  - line spacing and margins;
+  - **fonts**: DejaVu Serif or Sans, your own (`fonts/own/`), or the Kindle's own reading fonts (Bookerly, Caecilia, Palatino, Baskerville, Helvetica, Futura, Amazon Ember, OpenDyslexic) under Text → Font → More. The Kindle's fonts are loaded from the device (`/usr/java/lib/fonts`), never copied or shipped. The font is for article text; menus and buttons stay in DejaVu, which has every symbol they use;
   - dark theme;
   - landscape with one or two columns;
+  - **auto-rotate** (Text → Orientation → Auto): follows the Oasis's accelerometer, including upside down for the other hand;
   - swappable page-button direction (set for portrait; in landscape the buttons keep that order on the turned device).
 - **Reader menu**: Library, Contents (headings and highlights, plus go to 0/25/50/75 %/end), Text, Light, Finish, Archive, and a page slider.
 - **Highlights**: hold a word and drag to select, pick one of Readeck's colours (four grey patterns, plus "Line" for Readeck's transparent highlight) and optionally add a note. Tap a highlight to change or remove it.
@@ -56,7 +59,9 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
 - **Browse server**, live over Wi-Fi:
   - Reading list / Archived / All;
   - newest or oldest first, label and favourites filters;
-  - **Get** pins one article to the Kindle; **Get whole page** pins the whole page.
+  - **Search** your whole Readeck (titles, text, sites, labels);
+  - **Get** pins one article to the Kindle; **Get whole page** pins the whole page;
+  - **Save a link**: type a web address and Readeck saves it; once Readeck has fetched the page, the Kindle downloads and pins it (if Readeck is still busy, the next sync brings it down).
 
 ### Device and setup
 - **Server setup inside the app**:
@@ -67,10 +72,13 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
 - **Device settings**:
   - server status;
   - storage (text vs images), with clear images / clear all;
-  - background sync while the Kindle sleeps (experimental);
+  - background sync while the Kindle sleeps (experimental). Switching it on also starts the helper whenever the Kindle boots (an upstart job, `/etc/upstart/readeck-sync.conf`); switching it Off removes that job;
   - Wi-Fi off after a sync;
   - where Exit takes you;
   - **Check for update**: installs the latest [GitHub release](https://github.com/mjonessa/readeck-kindle/releases) over Wi-Fi, keeping your library and settings. Once it's installed the button becomes **Relaunch**, which restarts Readeck on the new version. Release builds check the repo they were built from; `update_repo` in config.ini overrides it.
+    - it only installs a newer version, and only if the zip matches the release's `readeck-kindle.sha256`;
+    - files the new version no longer ships are removed, and if copying fails halfway the previous version is put back;
+    - the version it replaced is kept: **KUAL → Readeck → Undo last update** goes back to it.
 - **Errors** are shown on screen in plain words, with Retry, Details (the log) and Dismiss.
 
 ## Install
@@ -106,20 +114,21 @@ You need [koxtoolchain](https://github.com/koreader/koxtoolchain)'s `kindlehf` t
 
 ```sh
 make dist      # fetches FBInk, cross-compiles, writes dist/readeck-kindle.zip
-make test      # 18 sync scenarios against tools/mock_readeck.py (ASan/UBSan)
+make test      # sync scenarios against tools/mock_readeck.py (ASan/UBSan), plus the updater and boot-job scripts
+make real-test # the main sync scenarios against a real Readeck in Docker (READECK_IMAGE=... for another version)
 make ui-test   # Linux only: runs the real app on a fake Oasis framebuffer (LD_PRELOAD shim), scripted taps,
                # checks highlights/sign-in/phone setup end to end, screenshots in build/shots/
 make host      # desktop build of everything
 ```
 
-`.github/workflows/build.yml` runs the tests and builds the zip on GitHub Actions.
-Pushing a `v*` tag (e.g. `git tag v0.4.6 && git push origin v0.4.6`) also publishes a GitHub release with the zip, which **Device settings → Check for update** installs. Release builds get their version from the tag (`RK_VERSION`); other builds report "dev".
+`.github/workflows/build.yml` runs the tests and builds the zip on GitHub Actions. It also runs `make real-test` against the latest Readeck image on every push and weekly, so a Readeck release that changes the API shows up before it reaches a Kindle.
+Pushing a `v*` tag (e.g. `git tag v0.4.6 && git push origin v0.4.6`) also publishes a GitHub release with the zip and its `readeck-kindle.sha256`, which **Device settings → Check for update** installs. (The checksum file's name mustn't contain ".zip": v0.5.0 and older take any asset with ".zip" in its name for the zip.) Release builds get their version from the tag (`RK_VERSION`); other builds report "dev".
 
 ### How the host tests work
 
 - `tools/fakefb.c` is an `LD_PRELOAD` shim. It gives FBInk a 1264×1680, 8-bit framebuffer in memory, so the real rendering code runs on a desktop and can be screenshotted.
 - `RK_SCRIPT=file` replays taps, holds, drags, swipes, page keys and sleep/wake instead of reading the touchscreen.
-- `RK_FAKE_DEVICE=1` stands in for battery, light and network status.
+- `RK_FAKE_DEVICE=1` stands in for battery, light and network status; the script's `turn 0-3` stands in for the accelerometer.
 - Scripted runs wait for each background sync to finish, so they stay deterministic.
 
 ## Layout
@@ -132,8 +141,9 @@ src/store.*       library + highlights        src/device.*      lipc: Wi-Fi, bat
 src/sync.*        push / pull / rule / fetch  src/setupd.*      phone setup web page
 src/html.*        HTML -> styled blocks       src/ui.*          widgets, hit boxes, QR codes
 src/config.*      config.ini + settings.json  src/screens_*.c   every screen; src/main.c event loop
-kual/readeck/     KUAL extension: launcher, background-sync helper, fonts, config example
-tools/            CLI, mock Readeck, fake framebuffer, tests
+src/sha256.*      update checksums
+kual/readeck/     KUAL extension: launcher, background-sync helper and boot job, updater/undo, fonts, config example
+tools/            CLI, mock Readeck, fake framebuffer, tests (mock, real Readeck, UI)
 ```
 
 ## What's been tested
@@ -147,11 +157,20 @@ On a **Kindle Oasis 3 (2019), FW 5.17.1**:
 - light and warmth (`flIntensity`, `currentAmberLevel`) and hardware dark mode;
 - the phone setup page on port 8080;
 - Exit to Kindle home, including when Readeck was opened from the library shortcut;
-- sync (full, incremental and in the background), sign-in, and in-app updates.
+- sync (full, incremental and in the background), sign-in, and in-app updates;
+- the Kindle's own fonts (Bookerly) for article text;
+- auto-rotate in all four positions, with taps and page buttons following (the motion sensor is grabbed, so the paused stock UI no longer turns its own toolbar over Readeck);
+- the library lock (a background sync skips while Readeck is open);
+- the boot job for background sync: installed and removed with the root filesystem left read-only, and upstart keeps the helper running;
+- installing a build with `apply-update.sh` (stale files removed, data kept) and **Undo last update** back to v0.5.0.
 
 Not tried on a real Kindle yet:
 
-- background sync while the Kindle sleeps (`rtcWakeup`), which is experimental;
+- background sync while the Kindle sleeps (`rtcWakeup`), which is experimental, and the boot job across an actual reboot;
+- the in-app download path with the checksum (needs a release that has `readeck-kindle.sha256`);
+- Search and Save a link in Browse (tested against a real Readeck, not from the Kindle);
+- the phone setup page with an idle connection (tested on the desktop);
+- auto-rotate on other models: the codes were measured on an Oasis 3; the log shows each one as "accelerometer code N -> turn T";
 - "Where I came from" as the Exit target;
 - other models, including the 191/193 page-key codes.
 
@@ -165,6 +184,8 @@ If something misbehaves, check `/tmp/readeck-kindle.log` (or KUAL → Readeck �
   proxy_buffers 8 32k;
   proxy_busy_buffers_size 64k;
   ```
+- **"Waiting for the background sync to finish…" when opening Readeck**: the background-sync helper is mid-sync. It finishes on its own (it has network timeouts); Readeck opens as soon as it's done.
+- **An update went wrong**: KUAL → Readeck → **Undo last update** puts the previous version back (your library and settings stay).
 - **"library.json unreadable" in the log**: the file was cut short, typically by a hard restart. Readeck keeps it as `data/library.json.bad` and loads `library.json.bak` instead.
 
 ## Licence

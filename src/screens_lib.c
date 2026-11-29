@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static const char* const SORT_NAMES[SORT__COUNT] = { "Date added \xC2\xB7 newest", "Date added \xC2\xB7 oldest",
 	                                             "Reading time \xC2\xB7 shortest", "Reading time \xC2\xB7 longest",
@@ -590,7 +591,7 @@ void label_pick_action(const hit* h)
 
 /* ------------------------------------------------------------ browse */
 
-static int br_rows(void) { return (G.H - S(64) - S(170) - S(130)) / S(92); }
+static int br_rows(void) { return (G.H - S(64) - S(226) - S(130)) / S(92); }
 
 void browse_open(void)
 {
@@ -606,7 +607,7 @@ void browse_open(void)
 		api_ctx a;
 		api_init(&a, &A.cfg, A.tmp);
 		api_query q = { .archived = A.br_tab == 0 ? 0 : A.br_tab == 1 ? 1 : -1, .marked = A.br_favs, .label = A.br_label,
-			            .oldest = A.br_oldest, .limit = br_rows(), .offset = A.br_offset };
+			            .oldest = A.br_oldest, .limit = br_rows(), .offset = A.br_offset, .search = A.br_search };
 		A.br_items = api_list(&a, &q, &A.br_total);
 		if (!A.br_items)
 			snprintf(A.br_msg, sizeof(A.br_msg), a.last.status ? "Readeck answered HTTP %d." : "Couldn't reach your Readeck server.",
@@ -619,6 +620,86 @@ static bool id_on_kindle(const char* id)
 {
 	rk_item* it = store_find(&A.st, id);
 	return it && on_kindle(it);
+}
+
+/* search box / link box over Browse, with the on-screen keyboard */
+static void input_draw(void)
+{
+	bool link = A.input_for == INPUT_LINK;
+	int  kbh = S(250), ph = S(170), y = G.H - kbh - ph;
+	gfx_fill(0, y, G.W, ph, 0xFF);
+	gfx_fill(0, y, G.W, S(2), 0x00);
+	gfx_text(S(20), y + S(16), G.W / 2, link ? "Save a link to Readeck" : "Search your Readeck", TX_BOLD, S(16), AL_LEFT);
+	ui_button(G.W - S(220), y + S(8), S(100), S(42), "Cancel", BTN_THIN, S(14), A_IN_CANCEL, 0);
+	ui_button(G.W - S(110), y + S(8), S(90), S(42), link ? "Save" : "Search", BTN_PRIMARY, S(14), A_IN_GO, 0);
+	gfx_frame(S(20), y + S(60), G.W - S(40), S(56), S(2), 0x00);
+	char t[640];
+	snprintf(t, sizeof(t), "%s|", A.input);
+	gfx_text(S(32), y + S(60) + (S(56) - S(17)) / 2, G.W - S(64), t, 0, S(17), AL_LEFT);
+	gfx_text(S(20), y + S(126), G.W - S(40),
+	         link ? "Readeck fetches the page; the Kindle downloads and pins it once it's ready."
+	              : "Searches titles, text, sites and labels on the server.",
+	         TX_ITALIC, S(13), AL_LEFT);
+	keyboard_draw(G.H - kbh, kbh);
+}
+
+static bool looks_like_url(const char* u)
+{
+	return (!strncmp(u, "http://", 7) && u[7]) || (!strncmp(u, "https://", 8) && u[8]);
+}
+
+/* POST the link, give Readeck a moment to extract it, then download and pin it like "Get". If it's
+ * still being extracted, pin it anyway: the next sync brings it down. */
+static void save_link(const char* url)
+{
+	char u[600];
+	snprintf(u, sizeof(u), "%s", url);
+	if (!strstr(u, "://")) snprintf(u, sizeof(u), "https://%s", url); /* typed "example.com/x" */
+	if (!looks_like_url(u)) { snprintf(A.status, sizeof(A.status), "That doesn't look like a web address."); return; }
+	app_status("Saving to Readeck\xE2\x80\xA6");
+	bool on = false;
+	if (!dev_wifi_ensure(30, &on, app_status)) { snprintf(A.status, sizeof(A.status), "Wi-Fi isn't connected."); return; }
+	api_ctx a;
+	api_init(&a, &A.cfg, A.tmp);
+	char id[64] = "";
+	int  st     = api_save_link(&a, u, id, sizeof(id));
+	if (st < 200 || st >= 300) {
+		snprintf(A.status, sizeof(A.status), st ? "Readeck didn't take it (HTTP %d)." : "Couldn't reach your Readeck server.", st);
+		return;
+	}
+	if (!id[0]) { snprintf(A.status, sizeof(A.status), "Saved to Readeck. It comes down with the next sync."); return; }
+	if (app_syncing()) {
+		rk_item* it = store_find(&A.st, id);
+		if (!it) it = store_add(&A.st, id);
+		if (it) { it->pinned = true; it->excluded = false; }
+		snprintf(A.status, sizeof(A.status), "Saved and pinned. It comes down with the sync after this one.");
+		return;
+	}
+	/* Readeck's bookmark state: 0 loaded, 1 error, 2 still loading */
+	app_status("Readeck is fetching the page\xE2\x80\xA6");
+	int state = 2;
+	for (int i = 0; i < 20 && state == 2; i++) {
+		jval* b = api_get(&a, id);
+		if (b) state = (int) json_num(b, "state", 0);
+		json_free(b);
+		if (state == 2) sleep(1);
+	}
+	if (state == 2) {
+		rk_item* it = store_find(&A.st, id);
+		if (!it) it = store_add(&A.st, id);
+		if (it) { it->pinned = true; it->excluded = false; }
+		snprintf(A.status, sizeof(A.status), "Saved. Readeck is still fetching it; it comes down with the next sync.");
+		return;
+	}
+	if (state == 1) {
+		snprintf(A.status, sizeof(A.status), "Saved, but Readeck couldn't fetch that page.");
+		return;
+	}
+	app_status("Downloading\xE2\x80\xA6");
+	char err[256] = "";
+	if (sync_fetch_one(&A.cfg, &A.st, A.tmp, id, err, sizeof(err)))
+		snprintf(A.status, sizeof(A.status), "Saved to Readeck, but the download failed: %s", err);
+	else snprintf(A.status, sizeof(A.status), "Saved, downloaded and pinned.");
 }
 
 void browse_draw(void)
@@ -634,6 +715,19 @@ void browse_draw(void)
 	ui_button(S(24), y, w1, S(46), A.br_oldest ? "Oldest first" : "Newest first", BTN_THIN, S(14), A_BR_SORT, 0);
 	ui_button(S(24) + w1 + S(8), y, w1, S(46), lab, BTN_THIN, S(14), A_BR_LABEL, 0);
 	ui_button(S(24) + 2 * (w1 + S(8)), y, w1, S(46), "\xE2\x98\x85 Favourites", A.br_favs ? BTN_SELECTED : BTN_THIN, S(14), A_BR_FAVS, 0);
+	y += S(56);
+	{
+		int  ws = G.W - S(48) - S(8) - w1;
+		char sl[260];
+		if (A.br_search[0]) {
+			snprintf(sl, sizeof(sl), "Search: %s", A.br_search);
+			ui_button(S(24), y, ws - S(54), S(46), sl, BTN_SELECTED, S(14), A_BR_SEARCH, 0);
+			ui_button(S(24) + ws - S(46), y, S(46), S(46), "\xC3\x97", BTN_THIN, S(18), A_BR_CLEAR_SEARCH, 0);
+		} else {
+			ui_button(S(24), y, ws, S(46), "Search\xE2\x80\xA6", BTN_THIN, S(14), A_BR_SEARCH, 0);
+		}
+		ui_button(S(24) + ws + S(8), y, w1, S(46), "+ Save a link", BTN_THIN, S(14), A_BR_SAVE_LINK, 0);
+	}
 	y += S(56);
 	char cl[200];
 	if (A.br_total >= 0 && A.br_items)
@@ -685,6 +779,7 @@ void browse_draw(void)
 	ui_hit(0, fy, G.W / 3, S(60), A_BR_PREV, 0);
 	ui_hit(G.W * 2 / 3, fy, G.W / 3, S(60), A_BR_NEXT, 0);
 	if (A.status[0] && A.screen == SCR_BROWSE) gfx_text(S(24), fy - S(24), G.W - S(48), A.status, TX_ITALIC, S(13), AL_LEFT);
+	if (A.ov == OV_INPUT) input_draw();
 }
 
 static void br_get(jval* b)
@@ -710,7 +805,46 @@ static void br_get(jval* b)
 void browse_action(const hit* h)
 {
 	int per = br_rows();
+	if (A.ov == OV_INPUT) {
+		bool go = h->action == A_IN_GO || (h->action == A_SV_KEY && keyboard_is_enter(h->arg));
+		if (h->action == A_SV_KEY && !go) {
+			keyboard_type(A.input, sizeof(A.input), h->arg);
+			ui_reset_hits();
+			gfx_clear();
+			browse_draw();
+			gfx_refresh(RF_FAST);
+			return;
+		}
+		if (!go && h->action != A_IN_CANCEL) return; /* the list underneath is covered */
+		A.ov = OV_NONE;
+		if (!go) { app_redraw(false); return; }
+		if (A.input_for == INPUT_SEARCH) {
+			snprintf(A.br_search, sizeof(A.br_search), "%s", A.input);
+			A.br_offset = 0;
+			browse_open();
+			return;
+		}
+		save_link(A.input);
+		store_save(&A.st);
+		app_redraw(false);
+		return;
+	}
 	switch (h->action) {
+	case A_BR_SEARCH:
+		A.input_for = INPUT_SEARCH;
+		snprintf(A.input, sizeof(A.input), "%s", A.br_search);
+		A.kb_shift = A.kb_sym = false;
+		A.ov       = OV_INPUT;
+		app_redraw(false);
+		return;
+	case A_BR_CLEAR_SEARCH: A.br_search[0] = '\0'; A.br_offset = 0; browse_open(); return;
+	case A_BR_SAVE_LINK:
+		A.input_for = INPUT_LINK;
+		snprintf(A.input, sizeof(A.input), "https://");
+		A.kb_shift = A.kb_sym = false;
+		A.ov       = OV_INPUT;
+		app_redraw(false);
+		return;
 	case A_BR_BACK:
 		json_free(A.br_items);
 		A.br_items  = NULL;

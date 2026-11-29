@@ -1,5 +1,5 @@
 /* Touch, page keys and power events -> gestures. RK_SCRIPT=<file> replays a script instead
- * (tap x y | hold x y | drag x0 y0 x1 y1 | swipe l|r|u|d [x y] | key fwd|back | sleep | wake | shot name | wait s) */
+ * (tap x y | hold x y | drag x0 y0 x1 y1 | swipe l|r|u|d [x y] | key fwd|back | sleep | wake | turn 0-3 | shot name | wait s) */
 #ifndef RK_INPUT_H
 #define RK_INPUT_H
 
@@ -20,6 +20,7 @@ typedef enum {
 	IN_FD,        /* an extra fd is readable (fd set) */
 	IN_SHOT,      /* script: take a screenshot (name set) */
 	IN_SYNC,      /* the background sync pipe is readable */
+	IN_ORIENT,    /* the device was turned: x = physical turn (0 upright, 1 CW, 2 upside down, 3 CCW) */
 	IN_QUIT,
 } in_kind;
 
@@ -38,5 +39,6 @@ void     input_watch_fd(int fd);  /* -1 clears */
 void     input_watch_sync(int fd); /* background sync pipe, -1 clears; scripts wait for it to finish */
 in_event input_wait(int timeout_ms); /* -1 = forever */
 bool     input_scripted(void);
+int      input_orientation(void); /* last physical turn the accelerometer reported, -1 if none/unknown */
 
 #endif

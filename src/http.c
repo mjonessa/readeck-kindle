@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -85,6 +88,11 @@ int http_request(const http_ctx* ctx, const char* method, const char* url, const
 	pid_t pid = fork();
 	if (pid < 0) { sb_free(&cfg); return -1; }
 	if (pid == 0) {
+#ifdef __linux__
+		/* if we're killed mid-download, curl goes too, instead of finishing into a file nobody owns */
+		prctl(PR_SET_PDEATHSIG, SIGKILL);
+		if (getppid() == 1) _exit(127);
+#endif
 		dup2(in_pipe[0], 0);
 		dup2(out_pipe[1], 1);
 		int devnull = open("/dev/null", O_WRONLY);
@@ -119,6 +127,14 @@ int http_request(const http_ctx* ctx, const char* method, const char* url, const
 		for (char* l = hdrs; l && *l;) {
 			char* nl = strchr(l, '\n');
 			if (!strncasecmp(l, "total-count:", 12)) resp->total_count = atol(l + 12);
+			else if (!strncasecmp(l, "bookmark-id:", 12)) {
+				const char* v = l + 12;
+				while (*v == ' ' || *v == '\t') v++;
+				size_t n = strcspn(v, "\r\n");
+				if (n >= sizeof(resp->bookmark_id)) n = sizeof(resp->bookmark_id) - 1;
+				memcpy(resp->bookmark_id, v, n);
+				resp->bookmark_id[n] = '\0';
+			}
 			l = nl ? nl + 1 : NULL;
 		}
 		free(hdrs);

@@ -71,6 +71,88 @@ void app_status(const char* msg)
 
 void app_save_settings(void) { settings_save(&A.cfg); }
 
+/* The Kindle's own reading fonts, loaded where they are (never copied or shipped):
+ * regular, italic, bold, bold italic in kindle_fonts_dir */
+static const struct {
+	const char* name;
+	const char* face[4];
+} KINDLE_FONTS[] = {
+	{ "Bookerly", { "Bookerly-Regular.ttf", "Bookerly-Italic.ttf", "Bookerly-Bold.ttf", "Bookerly-BoldItalic.ttf" } },
+	{ "Caecilia", { "Caecilia_LT_65_Medium.ttf", "Caecilia_LT_66_Medium_Italic.ttf", "Caecilia_LT_75_Bold.ttf", "Caecilia_LT_76_Bold_Italic.ttf" } },
+	{ "Palatino", { "Palatino-Regular.ttf", "Palatino-Italic.ttf", "Palatino-Bold.ttf", "Palatino-BoldItalic.ttf" } },
+	{ "Baskerville", { "Baskerville-Regular.ttf", "Baskerville-Italic.ttf", "Baskerville-Bold.ttf", "Baskerville-BoldItalic.ttf" } },
+	{ "Helvetica", { "Helvetica_LT_65_Medium.ttf", "Helvetica_LT_66_Medium_Italic.ttf", "Helvetica_LT_75_Bold.ttf", "Helvetica_LT_76_Bold_Italic.ttf" } },
+	{ "Futura", { "Futura-Medium.ttf", "Futura-MediumOblique.ttf", "Futura-Bold.ttf", "Futura-BoldOblique.ttf" } },
+	{ "Amazon Ember", { "Amazon-Ember-Regular.ttf", "Amazon-Ember-RegularItalic.ttf", "Amazon-Ember-Bold.ttf", "Amazon-Ember-BoldItalic.ttf" } },
+	{ "OpenDyslexic", { "OpenDyslexic-Regular.otf", "OpenDyslexic-Italic.otf", "OpenDyslexic-Bold.otf", "OpenDyslexic-BoldItalic.otf" } },
+};
+#define NKINDLE_FONTS ((int) (sizeof(KINDLE_FONTS) / sizeof(KINDLE_FONTS[0])))
+
+static bool kindle_font_paths(int i, char out[4][1200])
+{
+	for (int k = 0; k < 4; k++) snprintf(out[k], sizeof(out[k]), "%s/%s", A.cfg.kindle_fonts_dir, KINDLE_FONTS[i].face[k]);
+	return !access(out[0], R_OK);
+}
+
+static bool own_font_paths(char own[4][1200], const char* const fallback[4]);
+
+bool app_has_own_font(void)
+{
+	char        o[4][1200];
+	const char* fb[4] = { "", "", "", "" };
+	return own_font_paths(o, fb);
+}
+
+int app_kindle_fonts(const char** names, int max)
+{
+	int  n = 0;
+	char p[4][1200];
+	for (int i = 0; i < NKINDLE_FONTS && n < max; i++)
+		if (kindle_font_paths(i, p)) names[n++] = KINDLE_FONTS[i].name;
+	return n;
+}
+
+/* "My fonts": own_font, or the first .ttf/.otf in fonts/own/; variants by common suffixes */
+static bool own_font_paths(char own[4][1200], const char* const fallback[4])
+{
+	char        dir[1100];
+	snprintf(dir, sizeof(dir), "%s/own", A.cfg.fonts_dir);
+	const char* base        = A.cfg.own_font;
+	char        found[1200] = "";
+	if (!base[0]) {
+		char cmd[1300];
+		snprintf(cmd, sizeof(cmd), "ls -1 '%s' 2>/dev/null | grep -i -E '\\.(ttf|otf)$' | grep -v -i -E 'bold|italic|oblique' | head -n 1", dir);
+		FILE* p = popen(cmd, "r");
+		if (p) {
+			char line[600] = "";
+			if (fgets(line, sizeof(line), p)) {
+				line[strcspn(line, "\r\n")] = 0;
+				if (line[0]) snprintf(found, sizeof(found), "%s/%s", dir, line);
+			}
+			pclose(p);
+		}
+		base = found;
+	}
+	if (!base[0] || access(base, R_OK)) return false;
+	snprintf(own[0], sizeof(own[0]), "%s", base);
+	const char* suf[4] = { "", "Italic", "Bold", "BoldItalic" };
+	for (int i = 1; i < 4; i++) {
+		char  stem[1100];
+		snprintf(stem, sizeof(stem), "%s", base);
+		char* dot = strrchr(stem, '.');
+		char  ext[16];
+		snprintf(ext, sizeof(ext), "%s", dot ? dot : ".ttf");
+		if (dot) *dot = 0;
+		char* dash = strrchr(stem, '-');
+		if (dash && (strstr(dash, "Regular") || strstr(dash, "regular"))) *dash = 0;
+		snprintf(own[i], sizeof(own[i]), "%s-%s%s", stem, suf[i], ext);
+		if (access(own[i], R_OK)) snprintf(own[i], sizeof(own[i]), "%s", fallback[i]);
+	}
+	return true;
+}
+
+/* The interface is always DejaVu (it has every symbol the UI draws): Sans if that's the choice,
+ * else Serif. Article text uses the chosen font: DejaVu, "My fonts" or one of the Kindle's. */
 static void load_fonts(void)
 {
 	char        r[4][1200];
@@ -82,65 +164,38 @@ static void load_fonts(void)
 		snprintf(r[i], sizeof(r[i]), "%s/%s", A.cfg.fonts_dir, names[i]);
 		reg[i] = r[i];
 	}
-	if (A.cfg.font == FONT_OWN) {
-		/* "My fonts": own_font, or the first .ttf/.otf in fonts/own/ ; variants by common suffixes */
-		static char own[4][1200];
-		char        dir[1100];
-		snprintf(dir, sizeof(dir), "%s/own", A.cfg.fonts_dir);
-		const char* base = A.cfg.own_font;
-		char        found[1200] = "";
-		if (!base[0]) {
-			char cmd[1300];
-			snprintf(cmd, sizeof(cmd), "ls -1 '%s' 2>/dev/null | grep -i -E '\\.(ttf|otf)$' | grep -v -i -E 'bold|italic|oblique' | head -n 1", dir);
-			FILE* p = popen(cmd, "r");
-			if (p) {
-				char line[600] = "";
-				if (fgets(line, sizeof(line), p)) {
-					line[strcspn(line, "\r\n")] = 0;
-					if (line[0]) snprintf(found, sizeof(found), "%s/%s", dir, line);
-				}
-				pclose(p);
-			}
-			base = found;
-		}
-		if (base[0] && !access(base, R_OK)) {
-			snprintf(own[0], sizeof(own[0]), "%s", base);
-			const char* suf[4] = { "", "Italic", "Bold", "BoldItalic" };
-			for (int i = 1; i < 4; i++) {
-				char  stem[1100];
-				snprintf(stem, sizeof(stem), "%s", base);
-				char* dot = strrchr(stem, '.');
-				char  ext[16];
-				snprintf(ext, sizeof(ext), "%s", dot ? dot : ".ttf");
-				if (dot) *dot = 0;
-				char* dash = strrchr(stem, '-');
-				if (dash && (strstr(dash, "Regular") || strstr(dash, "regular"))) *dash = 0;
-				snprintf(own[i], sizeof(own[i]), "%s-%s%s", stem, suf[i], ext);
-				if (access(own[i], R_OK)) snprintf(own[i], sizeof(own[i]), "%s", r[i]);
-			}
-			for (int i = 0; i < 4; i++) reg[i] = own[i];
-		}
-	}
 	char mono[1200];
 	snprintf(mono, sizeof(mono), "%s/DejaVuSansMono.ttf", A.cfg.fonts_dir);
-	if (gfx_load_fonts(reg, mono)) {
-		/* fall back to the bundled serif */
-		for (int i = 0; i < 4; i++) {
-			snprintf(r[i], sizeof(r[i]), "%s/%s", A.cfg.fonts_dir, serif[i]);
-			reg[i] = r[i];
-		}
-		gfx_load_fonts(reg, mono);
+	gfx_load_fonts(reg, mono);
+
+	static char body[4][1200];
+	const char* breg[4] = { body[0], body[1], body[2], body[3] };
+	bool        have    = false;
+	if (A.cfg.font == FONT_OWN) have = own_font_paths(body, reg);
+	if (A.cfg.font == FONT_KINDLE) {
+		for (int i = 0; i < NKINDLE_FONTS && !have; i++)
+			if (!strcmp(KINDLE_FONTS[i].name, A.cfg.kindle_font)) have = kindle_font_paths(i, body);
+		if (!have) fprintf(stderr, "readeck: Kindle font \"%s\" not found in %s\n", A.cfg.kindle_font, A.cfg.kindle_fonts_dir);
 	}
+	if (have && gfx_load_body_font(breg)) {
+		fprintf(stderr, "readeck: couldn't load %s; articles use DejaVu\n", body[0]);
+		have = false;
+	}
+	if (!have) gfx_load_body_font(NULL);
+}
+
+/* Portrait, landscape, or (auto) whichever way the accelerometer says the Kindle is held */
+static void apply_orientation(void)
+{
+	int sensed = input_orientation();
+	if (A.cfg.orient == ORIENT_AUTO && sensed >= 0) gfx_set_turn(sensed);
+	else if (A.cfg.orient != ORIENT_AUTO) gfx_set_rotation(A.cfg.orient == ORIENT_LANDSCAPE ? 1 : 0);
+	input_set_geometry(G.native_w, G.native_h, G.turn, A.cfg.swap_page_keys);
 }
 
 void app_apply_reading_settings(void)
 {
-	int want = A.cfg.orient == ORIENT_LANDSCAPE ? 1 : 0;
-	if (want != G.rotation) {
-		gfx_set_rotation(want);
-		input_set_geometry(G.native_w, G.native_h, G.turn, A.cfg.swap_page_keys);
-	}
-	input_set_geometry(G.native_w, G.native_h, G.turn, A.cfg.swap_page_keys);
+	apply_orientation();
 	gfx_set_dark(A.cfg.dark);
 	ui_set_scale();
 	load_fonts();
@@ -602,6 +657,20 @@ static void handle(const in_event* ev)
 		break;
 	case IN_WAKE: A.woke = true; app_redraw(true); break;
 	case IN_SYNC: bg_read(); break;
+	case IN_ORIENT: {
+		if (A.cfg.orient != ORIENT_AUTO) break;
+		int was = G.turn, landscape = G.rotation;
+		apply_orientation();
+		if (G.turn == was) break;
+		fprintf(stderr, "readeck: auto-rotate: held at turn %d, screen now turn %d (%dx%d)\n", ev->x, G.turn, G.W, G.H);
+		if (G.rotation != landscape) ui_set_scale();
+		/* the layout depends on the page size; upside down keeps it, so the page stays put */
+		if (A.screen == SCR_READER || A.screen == SCR_CONTENTS || A.screen == SCR_END) {
+			if (G.rotation != landscape) { app_status("Laying out pages\xE2\x80\xA6"); reader_relayout(); }
+		}
+		app_redraw(true);
+		break;
+	}
 	case IN_TICK:
 		if (A.screen == SCR_SERVER) server_tick();
 		break;
@@ -646,7 +715,6 @@ int main(int argc, char** argv)
 	snprintf(p, sizeof(p), "%s/config.ini", base);
 	config_load(&A.cfg, p);
 	settings_load(&A.cfg);
-	if (store_open(&A.st, A.cfg.data_dir)) fprintf(stderr, "readeck: library.json unreadable, starting fresh\n");
 
 	if (gfx_open(A.cfg.dpi)) { fprintf(stderr, "readeck: can't open the framebuffer\n"); return 1; }
 	signal(SIGTERM, on_signal);
@@ -655,6 +723,17 @@ int main(int argc, char** argv)
 	signal(SIGPIPE, SIG_IGN);
 	input_open();
 	app_apply_reading_settings();
+
+	/* a background sync (rk-cli) may be writing the library: let it finish rather than load a copy
+	 * it's about to replace, or have it overwrite what we change */
+	int lock = store_lock(A.cfg.data_dir, 0);
+	if (lock == -1) {
+		gfx_clear();
+		app_status("Waiting for the background sync to finish\xE2\x80\xA6");
+		lock = store_lock(A.cfg.data_dir, 600);
+		if (lock == -1) fprintf(stderr, "readeck: the library is still locked after 10 min; going ahead\n");
+	}
+	if (store_open(&A.st, A.cfg.data_dir)) fprintf(stderr, "readeck: library.json unreadable, starting fresh\n");
 
 	A.running = true;
 	A.screen  = SCR_LIBRARY;
@@ -693,10 +772,11 @@ int main(int argc, char** argv)
 	ui_reset_hits();
 	gfx_clear();
 	gfx_refresh(RF_FULL);
-	if (G.rotation) gfx_set_rotation(0);
+	if (G.quarter) gfx_set_rotation(0);
 	input_close();
 	gfx_close();
 	store_close(&A.st);
+	store_unlock(lock);
 	free(A.vis);
 	return 0;
 }

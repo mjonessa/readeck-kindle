@@ -16,6 +16,8 @@ static FBInkConfig   base;
 static FBInkState    state;
 static FBInkOTConfig mono_ot; /* holds the mono font set (fbink_add_ot_font_v2) */
 static bool          have_mono;
+static FBInkOTConfig body_ot; /* the reading font (TX_BODY), when it isn't the interface font */
+static bool          have_body;
 static uint32_t      portrait_rota;
 
 /* ---- width cache ---- */
@@ -97,6 +99,8 @@ void gfx_close(void)
 	if (fbfd < 0) return;
 	fbink_free_ot_fonts();
 	if (have_mono) fbink_free_ot_fonts_v2(&mono_ot);
+	if (have_body) fbink_free_ot_fonts_v2(&body_ot);
+	have_body = false;
 	fbink_close(fbfd);
 	fbfd = -1;
 	wc_clear();
@@ -120,24 +124,65 @@ int gfx_load_fonts(const char* const reg[4], const char* mono)
 	return 0;
 }
 
-int gfx_set_rotation(int rotation)
+int gfx_load_body_font(const char* const reg[4])
 {
-	if (rotation == G.rotation) return 0;
-	/* landscape = portrait + 3 in the driver's numbering; which physical way that turns is read back below */
-	uint32_t rota = rotation ? (portrait_rota + 3) % 4 : portrait_rota;
+	static const FONT_STYLE_T st[4] = { FNT_REGULAR, FNT_ITALIC, FNT_BOLD, FNT_BOLD_ITALIC };
+	if (have_body) fbink_free_ot_fonts_v2(&body_ot);
+	memset(&body_ot, 0, sizeof(body_ot));
+	have_body = false;
+	wc_clear();
+	if (!reg || !reg[0]) return -1;
+	if (fbink_add_ot_font_v2(reg[0], FNT_REGULAR, &body_ot)) {
+		fbink_free_ot_fonts_v2(&body_ot);
+		memset(&body_ot, 0, sizeof(body_ot));
+		return -1;
+	}
+	for (int i = 1; i < 4; i++)
+		if (!reg[i] || fbink_add_ot_font_v2(reg[i], st[i], &body_ot))
+			fbink_add_ot_font_v2(i == 3 && reg[2] ? reg[2] : reg[0], st[i], &body_ot);
+	have_body = true;
+	return 0;
+}
+
+/* q: quarter turns from portrait in the driver's numbering */
+static int set_quarter(int q)
+{
+	uint32_t rota = (portrait_rota + (uint32_t) q) % 4;
 	int      rc   = fbink_set_fb_info(fbfd, rota, KEEP_CURRENT_BITDEPTH, KEEP_CURRENT_GRAYSCALE, &base);
 	if (rc < 0) return -1;
 	fbink_get_state(&base, &state);
-	G.rotation = rotation;
+	G.quarter  = q;
+	G.rotation = q & 1;
 	/* Linux numbering (0 up, 1 CW, 2 upside down, 3 CCW): the turn is the difference from portrait.
-	 * The Oasis 3 reports 0 in portrait and 3 here, i.e. a quarter counter-clockwise; other Kindles
-	 * start elsewhere, so don't assume. Touch mapping follows this. */
-	G.turn     = (int) ((state.current_rota + 4 - portrait_rota) % 4);
-	G.W        = (int) state.screen_width;
-	G.H        = (int) state.screen_height;
-	if (rotation && G.W < G.H) { int t = G.W; G.W = G.H; G.H = t; } /* fake fb / odd drivers */
-	if (!rotation && G.W > G.H) { int t = G.W; G.W = G.H; G.H = t; }
+	 * The Oasis 3 reports 0 in portrait and 3 for driver + 3, i.e. a quarter counter-clockwise; other
+	 * Kindles start elsewhere, so don't assume. Touch mapping follows this. */
+	G.turn = (int) ((state.current_rota + 4 - portrait_rota) % 4);
+	G.W    = (int) state.screen_width;
+	G.H    = (int) state.screen_height;
+	if (G.rotation && G.W < G.H) { int t = G.W; G.W = G.H; G.H = t; } /* fake fb / odd drivers */
+	if (!G.rotation && G.W > G.H) { int t = G.W; G.W = G.H; G.H = t; }
 	return 0;
+}
+
+int gfx_set_rotation(int rotation)
+{
+	/* landscape = portrait + 3 in the driver's numbering; which physical way that turns is read back */
+	int q = rotation ? 3 : 0;
+	if (q == G.quarter) return 0;
+	return set_quarter(q);
+}
+
+int gfx_set_turn(int turn)
+{
+	turn &= 3;
+	if (G.turn == turn && G.quarter >= 0) return 0;
+	/* drivers disagree on numbering: take the quarter that reads back as the wanted turn */
+	for (int i = 0; i < 4; i++) {
+		int q = (turn + i) % 4;
+		if (set_quarter(q)) return -1;
+		if (G.turn == turn) return 0;
+	}
+	return set_quarter(turn);
 }
 
 void gfx_set_dark(bool dark)
@@ -162,6 +207,9 @@ static void ot_setup(FBInkOTConfig* ot, uint8_t flags, int px)
 	if ((flags & TX_MONO) && have_mono) {
 		ot->font  = mono_ot.font;
 		ot->style = (flags & TX_BOLD) ? FNT_BOLD : FNT_REGULAR;
+	} else if ((flags & TX_BODY) && have_body) {
+		ot->font  = body_ot.font;
+		ot->style = style_of(flags);
 	} else {
 		ot->style = style_of(flags);
 	}

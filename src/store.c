@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -169,6 +171,61 @@ bool item_pending(const rk_item* it)
 }
 
 bool item_is_favourite(const rk_item* it) { return it->want_mark ? it->mark_value : it->server_marked; }
+
+int store_lock(const char* dir, int wait_s)
+{
+	mkdir(dir, 0755);
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/.lock", dir);
+	int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0) return -2; /* can't lock (read-only?): carry on unlocked rather than refuse to run */
+	for (int waited = 0;; waited++) {
+		if (!flock(fd, LOCK_EX | LOCK_NB)) return fd;
+		if (errno != EWOULDBLOCK && errno != EINTR) return fd; /* no flock on this filesystem */
+		if (wait_s >= 0 && waited >= wait_s) break;
+		sleep(1);
+	}
+	close(fd);
+	return -1;
+}
+
+void store_unlock(int lock)
+{
+	if (lock >= 0) close(lock); /* closing the last descriptor releases the flock */
+}
+
+static bool is_part(const char* name)
+{
+	size_t n = strlen(name);
+	return n > 5 && !strcmp(name + n - 5, ".part");
+}
+
+static void sweep_dir(const char* dir, bool recurse)
+{
+	DIR* d = opendir(dir);
+	if (!d) return;
+	struct dirent* e;
+	while ((e = readdir(d))) {
+		if (e->d_name[0] == '.') continue;
+		char p[1400];
+		snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+		if (is_part(e->d_name)) unlink(p);
+		else if (recurse) {
+			struct stat sb;
+			if (!stat(p, &sb) && S_ISDIR(sb.st_mode)) sweep_dir(p, false);
+		}
+	}
+	closedir(d);
+}
+
+void store_sweep_partial(rk_store* s)
+{
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/articles", s->dir);
+	sweep_dir(p, false);
+	snprintf(p, sizeof(p), "%s/img", s->dir);
+	sweep_dir(p, true);
+}
 
 int store_open(rk_store* s, const char* dir)
 {

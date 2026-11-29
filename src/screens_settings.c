@@ -2,11 +2,14 @@
 #include "app.h"
 #include "device.h"
 #include "setupd.h"
+#include "sha256.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -339,6 +342,26 @@ static void write_schedule(void)
 	snprintf(p, sizeof(p), "%s/schedule", A.cfg.data_dir);
 	const char* v = A.cfg.schedule == SCHED_NIGHTLY ? "nightly\n" : A.cfg.schedule == SCHED_6H ? "6h\n" : "off\n";
 	write_file_atomic(p, v, strlen(v));
+	/* and start the helper at boot while it's on (an upstart job; Off removes it) */
+	char cmd[1300];
+	snprintf(cmd, sizeof(cmd), "sh '%s/bin/bootjob.sh' %s >>/tmp/readeck-kindle.log 2>&1", A.cfg.base_dir,
+	         A.cfg.schedule == SCHED_OFF ? "remove" : "install");
+	if (system(cmd)) fprintf(stderr, "readeck: couldn't %s the boot job for background sync\n", A.cfg.schedule == SCHED_OFF ? "remove" : "add");
+}
+
+/* "0.5.1" > "0.5.0"? Builds without a version ("dev") take any release. */
+static int version_cmp(const char* a, const char* b)
+{
+	if (!isdigit((unsigned char) *b)) return isdigit((unsigned char) *a) ? 1 : strcmp(a, b) != 0;
+	if (!isdigit((unsigned char) *a)) return -1;
+	while (*a || *b) {
+		long x = strtol(a, (char**) &a, 10), y = strtol(b, (char**) &b, 10);
+		if (x != y) return x > y ? 1 : -1;
+		if (*a == '.') a++;
+		if (*b == '.') b++;
+		if (!isdigit((unsigned char) *a) || !isdigit((unsigned char) *b)) break;
+	}
+	return 0;
 }
 
 static void check_update(void)
@@ -363,19 +386,46 @@ static void check_update(void)
 	http_resp_free(&r);
 	const char* tag = json_str(v, "tag_name", "");
 	const char* t   = *tag == 'v' ? tag + 1 : tag;
-	if (!*t || !strcmp(t, VERSION)) {
+	if (!*t || version_cmp(t, VERSION) <= 0) {
 		snprintf(dv_msg, sizeof(dv_msg), "You're up to date (%s).", VERSION);
 		json_free(v);
 		return;
 	}
+	/* the zip, and the SHA-256 that CI publishes next to it (readeck-kindle.sha256: no ".zip" in
+	 * the name, since v0.5.0 and older take any asset with ".zip" in it for the zip) */
 	const char* asset = NULL;
-	jval*       as    = json_get(v, "assets");
-	for (jval* a = as ? as->child : NULL; a; a = a->next)
-		if (strstr(json_str(a, "name", ""), ".zip")) asset = json_str(a, "browser_download_url", NULL);
+	char        zip_name[200] = "";
+	jval*       as            = json_get(v, "assets");
+	for (jval* a = as ? as->child : NULL; a; a = a->next) {
+		const char* n = json_str(a, "name", "");
+		size_t      l = strlen(n);
+		if (l > 4 && !strcmp(n + l - 4, ".zip")) { asset = json_str(a, "browser_download_url", NULL); snprintf(zip_name, sizeof(zip_name), "%s", n); }
+	}
+	const char* sum_asset = NULL;
+	for (jval* a = as ? as->child : NULL; a && zip_name[0]; a = a->next) {
+		char want[220];
+		snprintf(want, sizeof(want), "%.*s.sha256", (int) strlen(zip_name) - 4, zip_name);
+		if (!strcmp(json_str(a, "name", ""), want)) sum_asset = json_str(a, "browser_download_url", NULL);
+	}
 	if (!asset) { snprintf(dv_msg, sizeof(dv_msg), "%s is out, but has no zip to install.", tag); json_free(v); return; }
+	if (!sum_asset) {
+		snprintf(dv_msg, sizeof(dv_msg), "%s is out, but has no checksum, so it isn't installed. Update over USB instead.", tag);
+		json_free(v);
+		return;
+	}
+	app_status("Downloading the update\xE2\x80\xA6");
+	char want[80] = "";
+	if (http_request(&h, "GET", sum_asset, NULL, NULL, &r) || r.status != 200 || !r.body) {
+		snprintf(dv_msg, sizeof(dv_msg), "Download failed.");
+		http_resp_free(&r);
+		json_free(v);
+		return;
+	}
+	sscanf(r.body, "%64[0-9a-fA-F]", want);
+	http_resp_free(&r);
 	char zip[600];
 	snprintf(zip, sizeof(zip), "%s/update.zip", A.tmp);
-	app_status("Downloading the update\xE2\x80\xA6");
+	h.timeout_s = 300; /* a few MB over slow Wi-Fi */
 	if (http_request(&h, "GET", asset, NULL, zip, &r) || r.status != 200) {
 		snprintf(dv_msg, sizeof(dv_msg), "Download failed.");
 		http_resp_free(&r);
@@ -383,20 +433,25 @@ static void check_update(void)
 		return;
 	}
 	http_resp_free(&r);
-	/* The zip contains readeck/...: unpack it to a staging dir (keeping data/ and config.ini out),
-	 * copy it over the extension, but stage the running binary and launcher as *.new: overwriting a
-	 * running executable fails (ETXTBSY) and a shell reads its script as it goes. readeck.sh swaps
-	 * them in after we exit. */
+	char got[65] = "";
+	for (char* c = want; *c; c++) *c = (char) tolower((unsigned char) *c);
+	if (strlen(want) != 64 || sha256_file(zip, got) || strcmp(got, want)) {
+		fprintf(stderr, "readeck: update checksum mismatch: want %s, got %s\n", want, got);
+		snprintf(dv_msg, sizeof(dv_msg), "The download was damaged (checksum mismatch), so nothing was installed. Try again.");
+		unlink(zip);
+		json_free(v);
+		return;
+	}
+	app_status("Installing\xE2\x80\xA6");
 	char cmd[3000];
-	snprintf(cmd, sizeof(cmd),
-	         "S='%s/upd'; rm -rf \"$S\" && mkdir -p \"$S\" && cd \"$S\""
-	         " && unzip -q '%s' -x 'readeck/data/*' 'readeck/config.ini'"
-	         " && [ -s readeck/bin/readeck ] && [ -s readeck/bin/readeck.sh ]"
-	         " && mv readeck/bin/readeck readeck/bin/readeck.new && mv readeck/bin/readeck.sh readeck/bin/readeck.sh.new"
-	         " && cp -r readeck/. '%s/' && cd / && rm -rf \"$S\" '%s' >/dev/null 2>&1",
-	         A.tmp, zip, A.cfg.base_dir, zip);
-	int rc = system(cmd);
-	snprintf(dv_msg, sizeof(dv_msg), rc ? "Couldn't unpack the update." : "Installed %s. Tap Relaunch to start it.", tag);
+	snprintf(cmd, sizeof(cmd), "sh '%s/bin/apply-update.sh' '%s' '%s' '%s' >>/tmp/readeck-kindle.log 2>&1", A.cfg.base_dir, zip,
+	         A.cfg.base_dir, A.tmp);
+	int st = system(cmd);
+	int rc = st == -1 ? -1 : WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+	unlink(zip);
+	if (rc == 0) snprintf(dv_msg, sizeof(dv_msg), "Installed %s. Tap Relaunch to start it.", tag);
+	else if (rc == 2) snprintf(dv_msg, sizeof(dv_msg), "%s's zip isn't a Readeck build. Nothing was installed.", tag);
+	else snprintf(dv_msg, sizeof(dv_msg), "Couldn't install %s; the current version was kept.", tag);
 	update_ready = rc == 0;
 	json_free(v);
 }
@@ -546,6 +601,8 @@ void keyboard_draw(int y, int h)
 	}
 }
 
+bool keyboard_is_enter(int key) { return key == K_NEXT; }
+
 void keyboard_type(char* buf, size_t n, int key)
 {
 	size_t len = strlen(buf);
@@ -671,6 +728,8 @@ static void connect(void)
 
 void server_tick(void)
 {
+	setupd_tick();
+	input_watch_fd(setupd_fd());
 	if (A.srv_stage != 1) return;
 	if (time(NULL) < A.next_poll) {
 		/* refresh the countdown every ~10 s without flashing */
@@ -690,7 +749,9 @@ void server_tick(void)
 void server_fd(void)
 {
 	char sv[512] = "", tok[512] = "";
-	if (!setupd_serve(A.srv_server, A.setup_pin, sv, sizeof(sv), tok, sizeof(tok))) return;
+	bool got = setupd_serve(A.srv_server, A.setup_pin, sv, sizeof(sv), tok, sizeof(tok));
+	input_watch_fd(setupd_fd()); /* the open connection while it's mid-request, else the listener */
+	if (!got) return;
 	snprintf(A.srv_server, sizeof(A.srv_server), "%s", sv);
 	if (tok[0]) {
 		snprintf(A.srv_token, sizeof(A.srv_token), "%s", tok);

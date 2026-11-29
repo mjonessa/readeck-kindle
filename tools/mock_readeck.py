@@ -10,7 +10,9 @@ GET    /api/bookmarks/<id>/article                (HTML with an image)
 GET    /img/<name>                                (PNG)
 GET/POST /api/bookmarks/<id>/annotations, PATCH/DELETE .../annotations/<aid>
 POST   /api/oauth/client, /api/oauth/device, /api/oauth/token  (device flow; /_approve approves)
-Test helpers: GET /_state, POST /_set {id: fields|null}, POST /_approve, GET /_log
+POST   /api/bookmarks {url, labels}               202 + Bookmark-Id (saving a link)
+Test helpers: GET /_state, POST /_set {id: fields|null}, POST /_approve, GET /_log,
+              POST /_delay {"article": seconds} (slow article downloads, for interrupting a sync)
 """
 import base64
 import datetime
@@ -18,6 +20,7 @@ import json
 import os
 import struct
 import sys
+import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -35,6 +38,7 @@ COLLECTIONS = {
 }
 NO_SYNC_ROUTE = os.environ.get("MOCK_NO_SYNC") == "1"
 STATS = {"list_calls": 0, "sync_calls": 0}
+DELAY = {"article": 0.0}
 
 
 def now_iso():
@@ -186,6 +190,8 @@ class H(BaseHTTPRequestHandler):
             if p[3] == "article":
                 if b.get("_article_status"):  # test hook: a proxy that won't pass this article on
                     return self._send(b["_article_status"], b"<html>Bad Gateway</html>", "text/html")
+                if DELAY["article"]:
+                    time.sleep(DELAY["article"])
                 return self._send(200, ARTICLE.encode(), "text/html; charset=utf-8")
             if p[3] == "annotations":
                 return self._send(200, list(ANNOTATIONS.get(p[2], {}).values()))
@@ -241,6 +247,9 @@ class H(BaseHTTPRequestHandler):
                     if "updated" not in fields:
                         BOOKMARKS[bid]["updated"] = now_iso()
             return self._send(200, {"ok": True})
+        if u.path == "/_delay":
+            DELAY.update(data)
+            return self._send(200, {"ok": True})
         if u.path == "/_approve":
             OAUTH["approved"] = True
             return self._send(200, {"ok": True})
@@ -270,6 +279,17 @@ class H(BaseHTTPRequestHandler):
             return self._send(201, {"access_token": "oauth-token-1", "token_type": "Bearer"})
         if not self._auth():
             return
+        if p == ["api", "bookmarks"]:
+            url = data.get("url", "")
+            if not url.startswith(("http://", "https://")):
+                return self._send(422, {"status": 422, "errors": {"url": ["invalid URL"]}})
+            bid = f"saved{len(BOOKMARKS):03d}"
+            BOOKMARKS[bid] = {"id": bid, "title": f"Saved: {url}", "site_name": "saved.example", "url": url,
+                              "created": now_iso(), "updated": now_iso(), "read_progress": 0, "is_archived": False,
+                              "is_marked": False, "labels": data.get("labels", []), "has_article": True, "state": 0,
+                              "word_count": 500}
+            return self._send(202, {"status": 202, "message": "Link submited"},
+                              headers={"Bookmark-Id": bid, "Location": f"/api/bookmarks/{bid}"})
         if p[:2] == ["api", "bookmarks"] and len(p) == 4 and p[3] == "annotations":
             if p[2] not in BOOKMARKS:
                 return self._send(404, {"status": 404})
@@ -286,4 +306,9 @@ class H(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
     seed(int(sys.argv[2]) if len(sys.argv) > 2 else 120)
-    ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+    class Server(ThreadingHTTPServer):
+        def handle_error(self, request, client_address):
+            if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+                return  # a client killed mid-request (the interrupted-sync test)
+            super().handle_error(request, client_address)
+    Server(("127.0.0.1", port), H).serve_forever()

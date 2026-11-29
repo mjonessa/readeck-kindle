@@ -61,6 +61,11 @@ typedef struct {
 	char     file[32];      /* metadata file in dir; "" = library.json (a background sync uses its own) */
 } rk_store;
 
+/* One writer at a time for a library: the app holds this lock while it runs, and rk-cli while it
+ * works (background sync, KUAL "Sync in background"), so they never save over each other.
+ * wait_s: 0 = don't wait, <0 = forever. Returns a lock handle (>= 0), or -1 if someone else holds it. */
+int      store_lock(const char* dir, int wait_s);
+void     store_unlock(int lock);
 int      store_open(rk_store* s, const char* dir);
 int      store_open_file(rk_store* s, const char* dir, const char* file); /* -2: file missing */
 int      store_save(rk_store* s);
@@ -69,6 +74,7 @@ rk_item* store_find(rk_store* s, const char* id);
 rk_item* store_add(rk_store* s, const char* id);
 void     store_remove(rk_store* s, const char* id);      /* drops metadata + files */
 void     store_delete_files(rk_store* s, rk_item* it);  /* files only */
+void     store_sweep_partial(rk_store* s);              /* drop *.part downloads a killed sync left */
 void     store_article_path(const rk_store* s, const char* id, char* out, size_t n);
 void     store_image_dir(const rk_store* s, const char* id, char* out, size_t n);
 void     store_hl_path(const rk_store* s, const char* id, char* out, size_t n);

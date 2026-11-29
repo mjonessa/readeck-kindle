@@ -207,4 +207,89 @@ rm -f "$T/data/token"
 cfg "" ; subst 's/testtoken/nope/' "$T/config.ini"
 run | grep -q "rejected this Kindle's sign-in" || fail "auth error"
 
+# fresh library for the rest
+T2="$T/second"
+mkdir -p "$T2"
+cfg2() { printf 'server = http://127.0.0.1:%s/api/\ntoken = testtoken\n%s\n' $PORT "$1" >"$T2/config.ini"; }
+run2() { "$CLI" "$T2" sync 2>/dev/null; }
+valid_json() { python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$1" 2>/dev/null; }
+
+echo "14. one writer at a time: a sync skips while the library is locked (the app is open)"
+cfg2 "rule = newest
+rule_count = 20"
+python3 -c 'import fcntl,sys,time,os; os.makedirs(sys.argv[1],exist_ok=True); f=open(sys.argv[1]+"/.lock","a"); fcntl.flock(f,fcntl.LOCK_EX); time.sleep(3)' "$T2/data" &
+HOLD=$!
+sleep 1
+OUT=$(run2 || true)
+echo "$OUT" | grep -q "rc=-3 busy" || fail "sync ran while the library was locked: $OUT"
+[ -f "$T2/data/library.json" ] && fail "locked sync wrote the library"
+wait $HOLD
+run2 | grep -q "rc=0 " || fail "sync after the lock was released"
+
+echo "15. a sync killed halfway leaves a readable library, and the next one finishes the job"
+rm -rf "$T2/data"
+cfg2 "rule = newest
+rule_count = 40"
+curl -s -XPOST "localhost:$PORT/_delay" -d '{"article": 0.15}' >/dev/null
+"$CLI" "$T2" sync >/dev/null 2>&1 &
+SYNC=$!
+sleep 3
+kill -9 $SYNC 2>/dev/null || fail "sync finished before it could be interrupted"
+wait $SYNC 2>/dev/null || true
+curl -s -XPOST "localhost:$PORT/_delay" -d '{"article": 0}' >/dev/null
+for f in library.json library.json.bak; do
+	[ -f "$T2/data/$f" ] && { valid_json "$T2/data/$f" || fail "$f unreadable after a kill"; }
+done
+OUT=$(run2 || true)
+echo "$OUT" | grep -q "rc=0 " || fail "sync after the kill: $OUT"
+# same result as a sync that was never interrupted
+T3="$T/third"; mkdir -p "$T3"; cp "$T2/config.ini" "$T3/"
+"$CLI" "$T3" sync >/dev/null 2>&1
+[ "$("$CLI" "$T2" list | cut -f1 | sort)" = "$("$CLI" "$T3" list | cut -f1 | sort)" ] || fail "after the kill: different articles than a clean sync"
+for f in "$T2"/data/articles/*.html; do [ -s "$f" ] || fail "empty article after the kill: $f"; done
+ls "$T2"/data/articles/*.part >/dev/null 2>&1 && { ls -la "$T2"/data/articles/ | grep part; fail "half-downloaded files left behind"; }
+valid_json "$T2/data/library.json" || fail "library.json after recovery"
+
+echo "16. save a link, search the server"
+OUT=$("$CLI" "$T2" save "https://example.org/a-new-link")
+echo "$OUT" | grep -q "save status=202 id=saved" || fail "save link: $OUT"
+"$CLI" "$T2" search "a-new-link" | grep -q "^saved" || fail "search didn't find the saved link"
+"$CLI" "$T2" save "not a url" | grep -q "status=422" || fail "a bad link was accepted"
+
+echo "17. background sync at boot: the job follows the setting"
+BJ="$T/readeck-sync.conf"
+BOOT="$(dirname "$0")/../kual/readeck/bin/bootjob.sh"
+RK_BOOTJOB="$BJ" sh "$BOOT" install || fail "bootjob install"
+grep -q "scheduler.sh" "$BJ" || fail "boot job doesn't start the helper"
+RK_BOOTJOB="$BJ" sh "$BOOT" install || fail "bootjob reinstall"
+[ "$(RK_BOOTJOB="$BJ" sh "$BOOT" status)" = installed ] || fail "bootjob status"
+RK_BOOTJOB="$BJ" sh "$BOOT" remove || fail "bootjob remove"
+[ -f "$BJ" ] && fail "boot job not removed"
+
+echo "18. in-app update: keeps data, config and own fonts, removes stale files, can be undone"
+KB="$T/ext/readeck"
+BIN="$(dirname "$0")/../kual/readeck/bin"
+mkdir -p "$KB/bin" "$KB/data" "$KB/fonts/own" "$T/upd-src/readeck/bin" "$T/upd-src/readeck/fonts" "$T/upd-tmp"
+cp "$BIN/apply-update.sh" "$BIN/rollback.sh" "$KB/bin/"
+echo old >"$KB/bin/readeck"; echo old >"$KB/bin/readeck.sh"; echo old >"$KB/stale.txt"; echo old >"$KB/menu.json"
+echo mine >"$KB/data/library.json"; echo mine >"$KB/config.ini"; echo mine >"$KB/fonts/own/My.ttf"
+echo new >"$T/upd-src/readeck/bin/readeck"; echo new >"$T/upd-src/readeck/bin/readeck.sh"; echo new >"$T/upd-src/readeck/menu.json"
+cp "$BIN/apply-update.sh" "$BIN/rollback.sh" "$T/upd-src/readeck/bin/"
+mkdir -p "$T/upd-src/readeck/data" && echo theirs >"$T/upd-src/readeck/data/library.json" && echo theirs >"$T/upd-src/readeck/config.ini"
+(cd "$T/upd-src" && zip -qr "$T/update.zip" readeck)
+sh "$KB/bin/apply-update.sh" "$T/update.zip" "$KB" "$T/upd-tmp" || fail "apply-update exit $?"
+[ "$(cat "$KB/bin/readeck.new")" = new ] && [ "$(cat "$KB/bin/readeck")" = old ] || fail "binary not staged as readeck.new"
+[ "$(cat "$KB/bin/readeck.sh.new")" = new ] || fail "launcher not staged"
+[ "$(cat "$KB/menu.json")" = new ] || fail "menu.json not updated"
+[ -f "$KB/stale.txt" ] && fail "stale file left behind"
+[ "$(cat "$KB/data/library.json")" = mine ] && [ "$(cat "$KB/config.ini")" = mine ] && [ "$(cat "$KB/fonts/own/My.ttf")" = mine ] || fail "user files touched"
+[ "$(cat "$KB/.previous/bin/readeck")" = old ] && [ -f "$KB/.previous/stale.txt" ] || fail "previous version not kept"
+printf 'not a zip' >"$T/bad.zip"
+sh "$KB/bin/apply-update.sh" "$T/bad.zip" "$KB" "$T/upd-tmp" 2>/dev/null && fail "a broken zip installed"
+mv "$KB/bin/readeck.new" "$KB/bin/readeck"; mv "$KB/bin/readeck.sh.new" "$KB/bin/readeck.sh" # what the launcher does on exit
+sh "$KB/bin/rollback.sh" >/dev/null || fail "rollback"
+[ "$(cat "$KB/bin/readeck")" = old ] && [ "$(cat "$KB/menu.json")" = old ] && [ -f "$KB/stale.txt" ] || fail "rollback didn't restore"
+[ "$(cat "$KB/data/library.json")" = mine ] || fail "rollback touched the library"
+[ -d "$KB/.previous" ] && fail ".previous kept after rollback"
+
 echo "all sync tests passed"

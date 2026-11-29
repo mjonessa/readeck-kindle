@@ -731,6 +731,7 @@ int sync_run(const rk_config* cfg, rk_store* st, const char* tmp_dir, sync_statu
 		return -2;
 	}
 	slog(&c, "sync start, %zu items", st->count);
+	store_sweep_partial(st); /* we hold the library lock, so no other download is running */
 
 	/* server version / features, cached */
 	jval* info = api_info(&c.api);

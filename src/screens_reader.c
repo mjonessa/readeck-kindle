@@ -262,14 +262,18 @@ static void draw_text_sheet(void)
 	ui_button(G.W - S(100), y + S(10), S(80), S(44), "Done", BTN_THIN, S(15), A_TX_DONE, 0);
 	char size[16];
 	snprintf(size, sizeof(size), "%d pt", A.cfg.font_size_pt);
+	char more[96];
+	if (A.cfg.font == FONT_KINDLE) snprintf(more, sizeof(more), "%s \xE2\x96\xBE", A.cfg.kindle_font);
+	else if (A.cfg.font == FONT_OWN) snprintf(more, sizeof(more), "My fonts \xE2\x96\xBE");
+	else snprintf(more, sizeof(more), "More \xE2\x96\xBE");
 	const char* opts[10][3] = {
-		{ "Serif", "Sans", "My fonts" },          { "A\xE2\x88\x92", size, "A+" },     { "Tight", "Normal", "Loose" },
+		{ "Serif", "Sans", more },          { "A\xE2\x88\x92", size, "A+" },     { "Tight", "Normal", "Loose" },
 		{ "Narrow", "Normal", "Wide" },           { "Left", "Justified", NULL },        { "Light", "Dark", NULL },
-		{ "Portrait", "Landscape", NULL },        { "1 column", "2 columns", NULL },   { "Top = back", "Top = forward", NULL },
+		{ "Portrait", "Landscape", "Auto" },      { "1 column", "2 columns", NULL },   { "Top = back", "Top = forward", NULL },
 		{ "Show", "Hide", NULL },
 	};
-	int sel[10] = { (int) A.cfg.font, -1, (int) A.cfg.spacing, (int) A.cfg.margins, A.cfg.justify, A.cfg.dark,
-		            A.cfg.orient == ORIENT_LANDSCAPE, A.cfg.landscape_cols == 2, A.cfg.swap_page_keys, !A.cfg.show_images };
+	int sel[10] = { A.cfg.font == FONT_SERIF ? 0 : A.cfg.font == FONT_SANS ? 1 : 2, -1, (int) A.cfg.spacing, (int) A.cfg.margins, A.cfg.justify, A.cfg.dark,
+		            (int) A.cfg.orient, A.cfg.landscape_cols == 2, A.cfg.swap_page_keys, !A.cfg.show_images };
 	int lw = S(130);
 	for (int r = 0; r < rows; r++) {
 		int ry = y + S(64) + r * rh;
@@ -281,6 +285,36 @@ static void draw_text_sheet(void)
 			ui_button(x + i * bw, ry, bw - S(2), rh - S(6), opts[r][i], st, S(14), A_TX_ROW, r * 10 + i);
 		}
 	}
+}
+
+/* Font list: DejaVu, the Kindle's own families (loaded from the device, never shipped), My fonts */
+static void draw_font_sheet(void)
+{
+	const char* kf[16];
+	int         nk  = app_kindle_fonts(kf, 16);
+	bool        own = app_has_own_font();
+	int         n   = 2 + nk + (own ? 1 : 0);
+	int         rh = S(60), rows = (n + 1) / 2, h = S(64) + rows * rh + S(70), y = G.H - h;
+	gfx_fill(0, y, G.W, h, 0xFF);
+	gfx_fill(0, y, G.W, S(2), 0x00);
+	gfx_text(S(20), y + S(18), G.W / 2, "Font", TX_BOLD, S(17), AL_LEFT);
+	ui_button(G.W - S(120), y + S(10), S(100), S(44), "\xE2\x80\xB9 Back", BTN_THIN, S(15), A_FONT_BACK, 0);
+	int bw = (G.W - S(40)) / 2;
+	for (int i = 0; i < n; i++) {
+		const char* name;
+		int         arg;
+		bool        on;
+		if (i == 0) { name = "DejaVu Serif"; arg = 0; on = A.cfg.font == FONT_SERIF; }
+		else if (i == 1) { name = "DejaVu Sans"; arg = 1; on = A.cfg.font == FONT_SANS; }
+		else if (i < 2 + nk) { name = kf[i - 2]; arg = 10 + (i - 2); on = A.cfg.font == FONT_KINDLE && !strcmp(A.cfg.kindle_font, name); }
+		else { name = "My fonts"; arg = 2; on = A.cfg.font == FONT_OWN; }
+		int bx = S(20) + (i % 2) * bw, by = y + S(64) + (i / 2) * rh;
+		ui_button(bx, by, bw - S(6), rh - S(8), name, on ? BTN_SELECTED : BTN_THIN, S(15), A_FONT_PICK, arg);
+	}
+	gfx_text(S(20), y + h - S(50), G.W - S(40),
+	         nk ? "For article text. The Kindle's fonts are used from the device, not copied."
+	            : "For article text. Add .ttf/.otf files to fonts/own/ for My fonts.",
+	         TX_ITALIC, S(13), AL_LEFT);
 }
 
 static void draw_cells(int x, int y, int w, int h, int level, int act)
@@ -392,6 +426,7 @@ void reader_draw(void)
 	switch (A.ov) {
 	case OV_MENU: draw_menu(); break;
 	case OV_TEXT: draw_text_sheet(); break;
+	case OV_FONT: draw_font_sheet(); break;
 	case OV_LIGHT: draw_light_sheet(); break;
 	case OV_SELECT: draw_select_bar(); break;
 	case OV_KEYBOARD: draw_note_keyboard(); break;
@@ -579,7 +614,10 @@ void reader_event(const in_event* ev)
 static void text_row(int r, int i)
 {
 	switch (r) {
-	case 0: A.cfg.font = (font_family) i; break;
+	case 0:
+		if (i == 2) { A.ov = OV_FONT; return; } /* the list of fonts */
+		A.cfg.font = (font_family) i;
+		break;
 	case 1:
 		if (i == 0 && A.cfg.font_size_pt > 7) A.cfg.font_size_pt--;
 		if (i == 2 && A.cfg.font_size_pt < 24) A.cfg.font_size_pt++;
@@ -588,7 +626,7 @@ static void text_row(int r, int i)
 	case 3: A.cfg.margins = (margin_size) i; break;
 	case 4: A.cfg.justify = i == 1; break;
 	case 5: A.cfg.dark = i == 1; break;
-	case 6: A.cfg.orient = i ? ORIENT_LANDSCAPE : ORIENT_PORTRAIT; break;
+	case 6: A.cfg.orient = i == 2 ? ORIENT_AUTO : i ? ORIENT_LANDSCAPE : ORIENT_PORTRAIT; break;
 	case 7: A.cfg.landscape_cols = i ? 2 : 1; break;
 	case 8: A.cfg.swap_page_keys = i == 1; break;
 	case 9: A.cfg.show_images = i == 0; break;
@@ -624,6 +662,27 @@ void reader_action(const hit* h, const in_event* ev)
 		}
 		A.ov = OV_NONE;
 		app_redraw(false);
+		return;
+	}
+	if (A.ov == OV_FONT) {
+		if (h && h->action == A_FONT_PICK) {
+			if (h->arg >= 10) {
+				const char* kf[16];
+				int         nk = app_kindle_fonts(kf, 16);
+				if (h->arg - 10 < nk) {
+					A.cfg.font = FONT_KINDLE;
+					snprintf(A.cfg.kindle_font, sizeof(A.cfg.kindle_font), "%s", kf[h->arg - 10]);
+				}
+			} else A.cfg.font = (font_family) h->arg;
+			app_save_settings();
+			app_status("Laying out pages\xE2\x80\xA6");
+			app_apply_reading_settings();
+			A.ov = OV_TEXT;
+			app_redraw(true);
+			return;
+		}
+		A.ov = h && h->action == A_FONT_BACK ? OV_TEXT : OV_NONE;
+		app_redraw(true);
 		return;
 	}
 	if (A.ov == OV_TEXT) {

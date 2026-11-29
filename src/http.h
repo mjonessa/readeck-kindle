@@ -20,6 +20,7 @@ typedef struct {
 	size_t body_len;
 	long   total_count; /* Readeck "Total-Count" header, -1 if absent */
 	int    curl_exit;   /* curl's exit code (6 = DNS, 7 = connect, 28 = timeout, 60 = cert) */
+	char   bookmark_id[64]; /* Readeck "Bookmark-Id" header (after saving a link), "" if absent */
 } http_resp;
 
 /* method: "GET", "PATCH", ...; body may be NULL. If out_path is set, the body is

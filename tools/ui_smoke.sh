@@ -124,14 +124,85 @@ RK_NO_SYNC=1 run "$S"
 grep -q oauth-token-1 "$T/base/data/token" || fail "approval sign-in didn't store a token"
 
 echo "5. phone setup page"
-printf 'tap 1010 64\ntap 1150 64\ntap 600 170\nwait 1\nwait 1\nwait 1\nwait 1\nwait 1\nwait 1\nquit\n' >"$S"
-( sleep 3; curl -s -m 5 localhost:8080/ | grep -q "Code shown on the Kindle" &&
+# a phone that connects and then sends nothing must not freeze the app: it's dropped after 5 s
+# and the real requests behind it still get answered
+printf 'tap 1010 64\ntap 1150 64\ntap 600 170\n' >"$S"
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do printf 'wait 1\ntick\n' >>"$S"; done
+printf 'quit\n' >>"$S"
+( sleep 2; python3 -c 'import socket,time; s=socket.create_connection(("127.0.0.1",8080)); time.sleep(8)' ) &
+( sleep 3; curl -s -m 10 localhost:8080/ | grep -q "Code shown on the Kindle" &&
   curl -s -m 5 -o /dev/null -w "%{http_code}" -d "pin=0000&server=http%3A%2F%2Fevil.example&token=x" localhost:8080/save >"$T/wrongpin" &&
   curl -s -m 10 -d "pin=4711&server=http%3A%2F%2F127.0.0.1%3A$PORT&token=testtoken" localhost:8080/save >/dev/null ) &
 RK_SETUP_PIN=4711 RK_NO_SYNC=1 run "$S"
 [ "$(cat "$T/wrongpin")" = 403 ] || fail "phone page accepted a wrong code"
 grep -q evil "$T/base/data/settings.json" && fail "wrong code changed the server"
 grep -q testtoken "$T/base/data/token" || fail "phone setup didn't save the token"
+
+echo "6. browse: search the server, save a link (downloaded and pinned)"
+# keyboard keys at 1264x1680: a 152,1370  r 452,1250  t 572,1250  ".com" 893,1610; Go 1134,898
+cat >"$S" <<'EOF'
+tap 620 64
+tap 400 422
+tap 152 1370
+tap 452 1250
+tap 572 1250
+shot 30_search_typing
+tap 1134 898
+shot 31_search_results
+tap 1029 422
+tap 152 1370
+tap 893 1610
+shot 32_save_link
+tap 1134 898
+shot 33_link_saved
+quit
+EOF
+RK_NO_SYNC=1 run "$S"
+curl -s "localhost:$PORT/_log" | grep -q "search=art" || fail "Browse search didn't reach the server"
+curl -s "localhost:$PORT/_state" | grep -q '"url": "https://a.com"' || fail "the saved link didn't reach the server"
+ls "$T/base/data/articles/"saved*.html >/dev/null 2>&1 || fail "the saved link wasn't downloaded"
+
+echo "7. auto-rotate follows the accelerometer"
+# settings.json (written by the app) wins over config.ini
+cp "$T/base/data/settings.json" "$T/settings.keep"
+python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["orient"]="auto"; json.dump(d,open(p,"w"))' "$T/base/data/settings.json"
+cat >"$S" <<'EOF'
+turn 3
+shot 34_auto_landscape
+turn 2
+shot 35_auto_upside_down
+tap 600 340
+shot 36_auto_reader_upside_down
+turn 0
+quit
+EOF
+RK_NO_SYNC=1 run "$S"
+grep -q "auto-rotate: held at turn 3, screen now turn 3" "$T/err" || { cat "$T/err"; fail "didn't turn to landscape"; }
+grep -q "auto-rotate: held at turn 2" "$T/err" || fail "didn't turn upside down"
+mv "$T/settings.keep" "$T/base/data/settings.json"
+
+echo "8. fonts: pick one of the Kindle's own (stand-ins here: DejaVu copied under Bookerly's names)"
+KF="$T/kindle-fonts"; mkdir -p "$KF"
+cp "$T/base/fonts/DejaVuSans.ttf" "$KF/Bookerly-Regular.ttf"; cp "$T/base/fonts/DejaVuSans-Oblique.ttf" "$KF/Bookerly-Italic.ttf"
+cp "$T/base/fonts/DejaVuSans-Bold.ttf" "$KF/Bookerly-Bold.ttf"; cp "$T/base/fonts/DejaVuSans-BoldOblique.ttf" "$KF/Bookerly-BoldItalic.ttf"
+cp "$T/base/config.ini" "$T/config.keep"
+printf 'kindle_fonts_dir = %s\n' "$KF" >>"$T/base/config.ini"
+cat >"$S" <<'EOF'
+tap 600 340
+tap 600 80
+tap 525 130
+tap 1070 669
+shot 37_font_list
+tap 340 1472
+shot 38_font_picked
+tap 1150 540
+shot 39_reader_kindle_font
+quit
+EOF
+RK_NO_SYNC=1 run "$S"
+grep -q '"font":"kindle"' "$T/base/data/settings.json" && grep -q '"kindle_font":"Bookerly"' "$T/base/data/settings.json" || { grep font "$T/base/data/settings.json"; fail "Kindle font not picked"; }
+grep -q "Kindle font\|couldn't load" "$T/err" && { cat "$T/err"; fail "Kindle font didn't load"; }
+mv "$T/config.keep" "$T/base/config.ini"
 
 if python3 -c "import PIL" 2>/dev/null; then
 	python3 - "$SHOTS" <<'EOF'

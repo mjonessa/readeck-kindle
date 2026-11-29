@@ -25,7 +25,7 @@
 #define KEY_PG_BACK_B 193
 #define KEY_PG_FWD_B 191
 
-static struct pollfd pfd[MAX_DEV + 3];
+static struct pollfd pfd[MAX_DEV + 4];
 static int           ndev;
 static int           touch_fd = -1;
 static int           max_x, max_y;
@@ -37,6 +37,8 @@ static FILE*         power;
 static pid_t         power_pid = -1;
 static int           extra_fd = -1;
 static int           sync_fd  = -1;
+static int           accel_fd = -1;
+static int           accel_turn = -1;
 static FILE*         script;
 
 /* touch state */
@@ -109,6 +111,57 @@ static bool wanted(const FBInkInputDevice* d)
 	       has_key(d->fd, KEY_PG_FWD_B);
 }
 
+/* The Oasis accelerometer is its own input device ("bma_interrupt" on the Oasis 3): EV_ABS /
+ * ABS_PRESSURE carrying an orientation code, no keys, no touch. */
+static bool is_accel(int fd)
+{
+	unsigned long ev = 0, abs[ABS_MAX / (8 * sizeof(long)) + 1];
+	if (ioctl(fd, EVIOCGBIT(0, sizeof(ev)), &ev) < 0 || !(ev & (1UL << EV_ABS)) || (ev & (1UL << EV_KEY))) return false;
+	memset(abs, 0, sizeof(abs));
+	if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs)), abs) < 0) return false;
+	bool pressure = (abs[0] >> ABS_PRESSURE) & 1;
+	bool xy       = ((abs[0] >> ABS_X) & 1) || ((abs[ABS_MT_POSITION_X / (8 * sizeof(long))] >> (ABS_MT_POSITION_X % (8 * sizeof(long)))) & 1);
+	return pressure && !xy;
+}
+
+/* orientation code -> how the picture must turn (as G.turn). Measured on an Oasis 3 (FW 5.17.1),
+ * held upright and turned: 15 upright (page buttons on the right), 17 buttons at the bottom (the
+ * picture's top along the panel's left edge: turn 3, the fixed landscape), 16 upside down,
+ * 18 buttons at the top. Other codes (flat on a table, say) leave the screen as it is. */
+static int accel_code_turn(int v)
+{
+	switch (v) {
+	case 15: return 0;
+	case 16: return 2;
+	case 17: return 3;
+	case 18: return 1;
+	default: return -1;
+	}
+}
+
+static void accel_open(void)
+{
+	for (int i = 0; i < 16 && accel_fd < 0; i++) {
+		char p[32];
+		snprintf(p, sizeof(p), "/dev/input/event%d", i);
+		int fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+		if (fd < 0) continue;
+		if (!is_accel(fd)) { close(fd); continue; }
+		accel_fd = fd;
+		/* grab it like the touchscreen: otherwise the paused stock UI's Xorg still turns and repaints
+		 * its own toolbar (the search bar) over ours whenever the Kindle is rotated */
+		ioctl(fd, EVIOCGRAB, 1);
+		struct input_absinfo a;
+		memset(&a, 0, sizeof(a));
+		if (!ioctl(fd, EVIOCGABS(ABS_PRESSURE), &a)) accel_turn = accel_code_turn(a.value);
+		char name[80] = "";
+		ioctl(fd, EVIOCGNAME(sizeof(name)), name);
+		fprintf(stderr, "readeck: accelerometer %s (%s), code %d -> turn %d\n", p, name, a.value, accel_turn);
+	}
+}
+
+int input_orientation(void) { return accel_turn; }
+
 int input_open(void)
 {
 	const char* sp = getenv("RK_SCRIPT");
@@ -146,6 +199,7 @@ int input_open(void)
 	mirror_x = st.touch_mirror_x;
 	mirror_y = st.touch_mirror_y;
 	power    = power_open();
+	accel_open();
 	return 0;
 }
 
@@ -156,6 +210,8 @@ void input_close(void)
 		close(pfd[i].fd);
 	}
 	ndev = 0;
+	if (accel_fd >= 0) { ioctl(accel_fd, EVIOCGRAB, 0); close(accel_fd); }
+	accel_fd = -1;
 	power_close();
 	if (script) { fclose(script); script = NULL; }
 }
@@ -214,6 +270,11 @@ static in_event script_event(void)
 		else if (!strcmp(cmd, "sleep")) ev.kind = IN_SLEEP;
 		else if (!strcmp(cmd, "wake")) ev.kind = IN_WAKE;
 		else if (!strcmp(cmd, "tick")) ev.kind = IN_TICK;
+		else if (!strcmp(cmd, "turn") && sscanf(line, "%*s %d", &p1) == 1 && p1 >= 0 && p1 <= 3) {
+			accel_turn = p1;
+			ev.kind    = IN_ORIENT;
+			ev.x       = p1;
+		}
 		else if (!strcmp(cmd, "wait") && sscanf(line, "%*s %d", &p1) == 1) { usleep((useconds_t) p1 * 1000000u); ev.kind = IN_TICK; }
 		else if (!strcmp(cmd, "shot") && sscanf(line, "%*s %63s", ev.name) == 1) ev.kind = IN_SHOT;
 		else if (!strcmp(cmd, "quit")) ev.kind = IN_QUIT;
@@ -244,6 +305,7 @@ in_event input_wait(int timeout_ms)
 		if (power) { pfd[n].fd = fileno(power); pfd[n].events = POLLIN; n++; }
 		if (extra_fd >= 0) { pfd[n].fd = extra_fd; pfd[n].events = POLLIN; n++; }
 		if (sync_fd >= 0) { pfd[n].fd = sync_fd; pfd[n].events = POLLIN; n++; }
+		if (accel_fd >= 0) { pfd[n].fd = accel_fd; pfd[n].events = POLLIN; n++; }
 		int wait = -1;
 		if (down && !held) wait = (int) (t_down + HOLD_MS - now_ms());
 		if (deadline >= 0) {
@@ -282,6 +344,24 @@ in_event input_wait(int timeout_ms)
 				return ev;
 			}
 			if (pfd[i].fd == extra_fd) { ev.kind = IN_FD; ev.fd = extra_fd; return ev; }
+			if (pfd[i].fd == accel_fd) {
+				struct input_event ae[16];
+				ssize_t            got = read(accel_fd, ae, sizeof(ae));
+				int                turn = -1;
+				for (ssize_t k = 0; k < got / (ssize_t) sizeof(ae[0]); k++) {
+					if (ae[k].type != EV_ABS || ae[k].code != ABS_PRESSURE) continue;
+					int t = accel_code_turn(ae[k].value);
+					fprintf(stderr, "readeck: accelerometer code %d -> turn %d\n", ae[k].value, t);
+					if (t >= 0) turn = t;
+				}
+				if (turn >= 0 && turn != accel_turn) {
+					accel_turn = turn;
+					ev.kind    = IN_ORIENT;
+					ev.x       = turn;
+					return ev;
+				}
+				continue;
+			}
 			struct input_event ie[64];
 			ssize_t            got = read(pfd[i].fd, ie, sizeof(ie));
 			for (ssize_t k = 0; k < got / (ssize_t) sizeof(ie[0]); k++) {

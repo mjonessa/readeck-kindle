@@ -14,6 +14,8 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 static int lfd = -1;
@@ -39,13 +41,15 @@ int setupd_start(int port)
 	return lfd;
 }
 
+static void conn_drop(void);
+
 void setupd_stop(void)
 {
+	conn_drop();
 	if (lfd >= 0) close(lfd);
 	lfd = -1;
 }
 
-int setupd_fd(void) { return lfd; }
 
 static void html_esc(sbuf* b, const char* s)
 {
@@ -98,28 +102,69 @@ static const char* CSS =
 	"border:2px solid #000}button{font:inherit;padding:.6em 1.4em;background:#000;color:#fff;border:0}"
 	"small{color:#555}</style>";
 
+/* One connection at a time, read as it arrives: the app's loop calls us whenever the socket is
+ * readable, so a slow (or idle) phone never holds up the screen. */
+static int    cfd = -1;
+static sbuf   creq;
+static time_t cdeadline;
+
+static void conn_drop(void)
+{
+	if (cfd >= 0) close(cfd);
+	cfd = -1;
+	sb_free(&creq);
+}
+
+int setupd_fd(void) { return cfd >= 0 ? cfd : lfd; }
+
+void setupd_tick(void)
+{
+	if (cfd >= 0 && time(NULL) > cdeadline) conn_drop(); /* 5 s to send a request */
+}
+
+/* has the whole request (headers + Content-Length body, 16 KB at most) arrived? */
+static bool request_complete(const sbuf* r)
+{
+	if (r->len >= 16384) return true;
+	char* he = r->s ? strstr(r->s, "\r\n\r\n") : NULL;
+	if (!he) return false;
+	char*  cl   = strcasestr(r->s, "\r\ncontent-length:");
+	size_t want = (size_t) (he + 4 - r->s) + (cl && cl < he ? (size_t) atol(cl + 17) : 0);
+	return r->len >= want;
+}
+
 bool setupd_serve(const char* current, const char* pin, char* server, size_t sn, char* token, size_t tn)
 {
 	if (lfd < 0) return false;
-	int fd = accept(lfd, NULL, NULL);
-	if (fd < 0) return false;
-	struct pollfd p = { fd, POLLIN, 0 };
-	sbuf          req;
-	sb_init(&req);
-	char buf[2048];
-	/* read headers + body, 3 s budget, 16 KB cap */
-	size_t want = 0;
-	while (req.len < 16384 && poll(&p, 1, 3000) > 0) {
-		ssize_t n = read(fd, buf, sizeof(buf));
-		if (n <= 0) break;
-		sb_putn(&req, buf, (size_t) n);
-		char* he = strstr(req.s, "\r\n\r\n");
-		if (he) {
-			char* cl = strcasestr(req.s, "\r\ncontent-length:");
-			want      = (size_t) (he + 4 - req.s) + (cl && cl < he ? (size_t) atol(cl + 17) : 0);
-			if (req.len >= want) break;
-		}
+	if (cfd < 0) {
+		cfd = accept(lfd, NULL, NULL);
+		if (cfd < 0) return false;
+		fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL) | O_NONBLOCK);
+		fcntl(cfd, F_SETFD, FD_CLOEXEC);
+		sb_init(&creq);
+		cdeadline = time(NULL) + 5;
 	}
+	char buf[2048];
+	for (;;) {
+		ssize_t n = read(cfd, buf, sizeof(buf));
+		if (n > 0) { sb_putn(&creq, buf, (size_t) n); if (creq.len >= 16384) break; continue; }
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+		if (n < 0 && errno == EINTR) continue;
+		break; /* closed */
+	}
+	if (!request_complete(&creq) && time(NULL) <= cdeadline) {
+		/* wait for the rest, unless the phone hung up */
+		struct pollfd q = { cfd, POLLIN, 0 };
+		if (!(poll(&q, 1, 0) > 0 && (q.revents & (POLLHUP | POLLERR)))) return false;
+	}
+	int  fd  = cfd;
+	sbuf req = creq;
+	cfd      = -1;
+	sb_init(&creq);
+	/* replies are small: let them go out in one blocking write */
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+	struct timeval tv = { 2, 0 };
+	setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 	bool got = false;
 	if (req.s && !strncmp(req.s, "POST /save", 10)) {
 		char* body = strstr(req.s, "\r\n\r\n");

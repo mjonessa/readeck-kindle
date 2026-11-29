@@ -33,6 +33,7 @@ static bstyle style_for(const block* b)
 	case B_HR: s.space_before = 0.8f; break;
 	default: break;
 	}
+	if (!(s.flags & TX_MONO)) s.flags |= TX_BODY; /* the reading font; code stays mono */
 	return s;
 }
 
@@ -129,6 +130,41 @@ static int measure_slice(const block* b, uint32_t off, uint32_t len, uint8_t fla
 	return w;
 }
 
+/* An unjustified line is drawn a run (same-style words) at a time, each run as one string, so FBInk
+ * spaces the words inside it at the font's exact, sub-pixel advances. The layout added up whole-pixel
+ * word widths instead, so a run drawn in one go ends a few pixels away from where its boxes say, and
+ * the next run (an italic word, a link) would start too close or too far. On lines with more than one
+ * run, measure each run as drawn and move what follows it to match; the boxes inside a run are
+ * spread to suit, so highlights and taps stay under their words. One-style lines are left alone. */
+static void align_runs(const block* b, box* bx, size_t n)
+{
+	float shift = 0;
+	for (size_t i = 0; i < n;) {
+		size_t j = i + 1;
+		while (j < n && bx[j].flags == bx[i].flags) j++;
+		float run_shift = shift;
+		if (j < n || shift != 0) {
+			for (size_t k = i; k < j; k++) {
+				bx[k].x = (int16_t) ((float) bx[k].x + shift);
+			}
+		}
+		if (j < n) { /* another run follows: where does this one really end? */
+			uint32_t off = bx[i].off, end = bx[j - 1].off + bx[j - 1].len;
+			int      lw  = (bx[j - 1].x + bx[j - 1].w) - bx[i].x;
+			char     t[512];
+			if (end > off && end - off < sizeof(t) && lw > 0) {
+				memcpy(t, b->text + off, end - off);
+				t[end - off] = '\0';
+				float drift = (float) (gfx_text_width(t, bx[i].flags, bx[i].px) - lw);
+				for (size_t k = i + 1; k < j; k++) /* spread it over the run's own words */
+					bx[k].x = (int16_t) ((float) bx[k].x + drift * (float) (bx[k].x - bx[i].x) / (float) lw);
+				shift = run_shift + drift;
+			}
+		}
+		i = j;
+	}
+}
+
 static void emit_line(ctx* c, const block* b, size_t bi, const bstyle* st, int px, int lh, seg* v, size_t n, bool last,
                       int indent_px)
 {
@@ -144,8 +180,9 @@ static void emit_line(ctx* c, const block* b, size_t bi, const bstyle* st, int p
 	float extra   = justify ? (float) (line_w - total) / (float) gaps : 0;
 	int   x0      = c->colx + indent_px;
 	if (st->centered && total < line_w) x0 += (line_w - total) / 2;
-	float x  = (float) x0;
-	int   ty = (lh - px) / 2;
+	float  x  = (float) x0;
+	int    ty = (lh - px) / 2;
+	size_t b0 = c->L->nboxes;
 	for (size_t i = 0; i < n; i++) {
 		if (i && v[i].space_before) x += (float) sp + extra;
 		box* bx      = push_box(c->L);
@@ -165,6 +202,7 @@ static void emit_line(ctx* c, const block* b, size_t bi, const bstyle* st, int p
 		bx->line     = c->line;
 		x += (float) v[i].w;
 	}
+	if (!justify) align_runs(b, c->L->boxes + b0, n);
 	if (b->type == B_QUOTE) {
 		box* bar   = push_box(c->L);
 		bar->kind  = BX_BAR;
@@ -308,7 +346,7 @@ static void layout_image(ctx* c, const block* b, size_t bi)
 	if (iw <= 0 || ih <= 0) {
 		if (b->len) {
 			bstyle st = style_for(b);
-			st.flags  = TX_ITALIC;
+			st.flags  = TX_ITALIC | TX_BODY;
 			st.scale  = 0.85f;
 			st.centered = true;
 			layout_text_block(c, b, bi, &st);

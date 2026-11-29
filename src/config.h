@@ -10,7 +10,7 @@ typedef enum { POOL_UNREAD, POOL_READING, POOL_ALL } rule_pool;
 typedef enum { SHUFFLE_SYNC, SHUFFLE_DAILY, SHUFFLE_NEVER } rule_shuffle;
 typedef enum { FINISH_ARCHIVE, FINISH_READ, FINISH_NONE } finish_action;
 typedef enum { SORT_ADDED_DESC, SORT_ADDED_ASC, SORT_LEN_ASC, SORT_LEN_DESC, SORT_PROGRESS, SORT_SITE, SORT_TITLE, SORT_SHUFFLE, SORT__COUNT } lib_sort;
-typedef enum { FONT_SERIF, FONT_SANS, FONT_OWN } font_family;
+typedef enum { FONT_SERIF, FONT_SANS, FONT_OWN, FONT_KINDLE } font_family;
 typedef enum { SPACING_TIGHT, SPACING_NORMAL, SPACING_LOOSE } line_spacing;
 typedef enum { MARGIN_NARROW, MARGIN_NORMAL, MARGIN_WIDE } margin_size;
 typedef enum { ORIENT_PORTRAIT, ORIENT_LANDSCAPE, ORIENT_AUTO } orientation;
@@ -29,6 +29,8 @@ typedef struct {
 	char data_dir[512];
 	char fonts_dir[512];
 	char own_font[512]; /* regular face of "My fonts"; siblings found by name */
+	char kindle_font[64];  /* FONT_KINDLE: a family from kindle_fonts_dir, e.g. "Bookerly" */
+	char kindle_fonts_dir[512]; /* the Kindle's own fonts (default /usr/java/lib/fonts) */
 
 	/* sync rule */
 	rule_mode    rule;

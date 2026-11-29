@@ -5,7 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-enum { TX_BOLD = 1, TX_ITALIC = 2, TX_MONO = 4, TX_LINK = 8 };
+enum { TX_BOLD = 1, TX_ITALIC = 2, TX_MONO = 4, TX_LINK = 8, TX_BODY = 16 }; /* TX_BODY: article text, in the reading font */
 enum { AL_LEFT, AL_CENTER, AL_RIGHT };
 
 typedef struct {
@@ -13,6 +13,7 @@ typedef struct {
 	int  dpi;
 	int  native_w, native_h;
 	int  rotation; /* 0 portrait, 1 landscape */
+	int  quarter;  /* quarter turns from portrait in the driver's numbering */
 	int  turn;     /* how the driver turned the picture from portrait: 0, 1 = quarter clockwise, 2, 3 = quarter counter-clockwise */
 	bool dark;
 	bool hw_invert;
@@ -24,7 +25,11 @@ int  gfx_open(int dpi_override);
 void gfx_close(void);
 /* family: regular/italic/bold/bolditalic paths; mono: one path (may be NULL) */
 int  gfx_load_fonts(const char* const reg[4], const char* mono);
+/* The reading font for TX_BODY text (regular, italic, bold, bold italic; missing faces fall back).
+ * NULL or a font that won't load: article text uses the interface font. Returns 0 if it loaded. */
+int  gfx_load_body_font(const char* const reg[4]);
 int  gfx_set_rotation(int rotation); /* 0 or 1; returns 0 on success */
+int  gfx_set_turn(int turn);         /* any of the four (Linux numbering, as G.turn), for auto-rotate */
 void gfx_set_dark(bool dark);
 
 int  gfx_text_width(const char* s, uint8_t flags, int px);            /* advance width, cached */

@@ -1,12 +1,14 @@
 /* CLI for exercising sync without the UI (also used by bin/sync.sh on the Kindle):
  *   rk-cli <base_dir> sync | list [all] | progress <id> <pct> | archive <id> | fav <id> 0|1
  *          label <id> +name|-name | pin <id> | exclude <id> | fetch <id> | oauth | hl <id> <sel> <a> <b> <color>
+ *          save <url> (save a link to Readeck) | search <text> (list matching server bookmarks)
  */
 #include "../src/api.h"
 #include "../src/config.h"
 #include "../src/store.h"
 #include "../src/sync.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -31,6 +33,14 @@ int main(int argc, char** argv)
 	snprintf(p, sizeof(p), "%s/config.ini", argv[1]);
 	config_load(&cfg, p);
 	settings_load(&cfg);
+	/* the app (or another rk-cli) has the library: a sync just skips, other commands wait a little */
+	bool is_sync = !strcmp(argv[2], "sync");
+	int  lock    = store_lock(cfg.data_dir, is_sync ? 0 : 30);
+	if (lock == -1) {
+		if (is_sync) printf("rc=-3 busy: Readeck or another sync is using the library\n");
+		else fprintf(stderr, "the library is in use (Readeck is open or a sync is running)\n");
+		return 3;
+	}
 	rk_store st;
 	if (store_open(&st, cfg.data_dir)) { fprintf(stderr, "library.json unreadable\n"); return 1; }
 	const char* tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
@@ -98,6 +108,22 @@ int main(int argc, char** argv)
 			if (!strcmp(h.v[i].id, argv[4])) h.v[i].deleted = true;
 		hl_save(&st, it->id, &h);
 		hl_free(&h);
+	} else if (!strcmp(cmd, "save") && argc >= 4) {
+		api_ctx a;
+		api_init(&a, &cfg, tmp);
+		char id[64] = "";
+		int  status = api_save_link(&a, argv[3], id, sizeof(id));
+		printf("save status=%d id=%s\n", status, id);
+		if (status < 200 || status >= 300) rc = 1;
+	} else if (!strcmp(cmd, "search") && argc >= 4) {
+		api_ctx a;
+		api_init(&a, &cfg, tmp);
+		api_query q     = { .archived = -1, .limit = 50, .search = argv[3] };
+		long      total = -1;
+		jval*     arr   = api_list(&a, &q, &total);
+		if (!arr) { printf("search failed: HTTP %d\n", a.last.status); rc = 1; }
+		for (jval* b = arr ? arr->child : NULL; b; b = b->next) printf("%s\t%s\n", json_str(b, "id", ""), json_str(b, "title", ""));
+		json_free(arr);
 	} else if (!strcmp(cmd, "oauth")) {
 		api_ctx a;
 		api_init(&a, &cfg, tmp);
@@ -123,5 +149,6 @@ int main(int argc, char** argv)
 	}
 	store_save(&st);
 	store_close(&st);
+	store_unlock(lock);
 	return rc < 0 ? 1 : rc;
 }
