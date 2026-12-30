@@ -696,4 +696,30 @@ finds() { "$CLI" "$N" find "$1" | cut -f1 | sort | tr '\n' ' '; }
 [ "$(finds 'lorem ipsum' | wc -w | tr -d ' ')" = 3 ] || fail "the other three have lorem ipsum: $(finds 'lorem ipsum')"
 "$CLI" "$N" find h2o | grep -q "They drink H₂O there" || fail "snippet: $("$CLI" "$N" find h2o)"
 
+echo "39. links in an article: found, queued by a tap, saved to Readeck with the next sync"
+post _set '{"bm119":{"_html":"<section><p>See <a href=\"https://a.example/one?x=1&amp;y=2\">the <b>first</b> page</a><a href=\" https://a.example/two \">second</a>, <a href=\"#fn1\">1</a> and <a href=\"mailto:x@a.example\">mail</a>.</p></section>","labels":[]}}'
+fresh "rule = newest
+rule_count = 3"
+runn >/dev/null
+want="https://a.example/one?x=1&y=2	the 
+https://a.example/one?x=1&y=2	first
+https://a.example/one?x=1&y=2	page
+https://a.example/two	second"
+got=$("$CLI" "$N" links bm119 | sed 's/	 */	/')
+[ "$(echo "$got" | tr -d ' ')" = "$(echo "$want" | tr -d ' ')" ] || fail "links: $got"
+[ "$("$CLI" "$N" tap-link https://a.example/one)" = 1 ] || fail "a link wasn't queued"
+[ "$("$CLI" "$N" tap-link https://a.example/one)" = 0 ] || fail "the same link was queued twice"
+"$CLI" "$N" tap-link "https://a.example/two" >/dev/null
+"$CLI" "$N" tap-link "ftp://a.example/three" >/dev/null
+post _fail '{"save":503}'
+out=$(runn) || true
+echo "$out" | grep -q "pending=3" || fail "links were lost when Readeck couldn't save them: $out"
+[ "$(wc -l <"$N/data/links" | tr -d ' ')" = 3 ] || fail "the queue changed"
+post _fail '{"save":0}'
+out=$(runn) || true
+echo "$out" | grep -q "pushed=2 .*pending=0 .*ftp://a.example/three" || fail "saving links: $out"
+[ ! -e "$N/data/links" ] || fail "links still queued"
+[ "$("$CLI" "$N" list | grep -c "a.example")" = 2 ] || fail "the saved articles didn't come: $("$CLI" "$N" list)"
+runn | grep -q "pushed=0 " || fail "links were sent again"
+
 echo "all sync tests passed"

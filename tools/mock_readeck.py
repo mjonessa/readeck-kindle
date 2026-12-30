@@ -374,6 +374,8 @@ class H(BaseHTTPRequestHandler):
             return self._batch(data)
         if p == ["api", "bookmarks"]:
             url = data.get("url", "")
+            if FAIL.get("save"):
+                return self._send(FAIL["save"], {"status": FAIL["save"]})
             if not url.startswith(("http://", "https://")):
                 return self._send(422, {"status": 422, "errors": {"url": ["invalid URL"]}})
             bid = f"saved{len(BOOKMARKS):03d}"

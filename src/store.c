@@ -166,6 +166,9 @@ void store_reset(rk_store* s)
 		snprintf(id, sizeof(id), "%s", s->items[s->count - 1].id);
 		store_remove(s, id);
 	}
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/links", s->dir);
+	unlink(p);
 	free(s->server_version);
 	s->server_version = NULL;
 	s->sync_since[0] = s->rule_key[0] = s->owner_server[0] = s->owner_account[0] = '\0';
@@ -176,7 +179,7 @@ void store_reset(rk_store* s)
 
 int store_unsent(const rk_store* s)
 {
-	int n = 0;
+	int n = links_count(s);
 	for (size_t i = 0; i < s->count; i++) n += item_pending(&s->items[i]) || hl_any_pending(s, s->items[i].id);
 	return n;
 }
@@ -752,4 +755,87 @@ bool hl_any_pending(const rk_store* s, const char* id)
 	for (size_t i = 0; i < h.n; i++) any |= h.v[i].dirty || h.v[i].deleted;
 	hl_free(&h);
 	return any;
+}
+
+/* ---- links to save ---- */
+
+static char* links_read(const rk_store* s, char* p, size_t n)
+{
+	snprintf(p, n, "%s/links", s->dir);
+	char* t = read_file(p, NULL);
+	return t ? t : strdup("");
+}
+
+/* The line that says url, NULL if none does */
+static char* links_line(char* t, const char* url)
+{
+	size_t n = strlen(url);
+	for (char* l = t; *l;) {
+		char* e = l + strcspn(l, "\n");
+		if ((size_t) (e - l) == n && !strncmp(l, url, n)) return l;
+		l = *e ? e + 1 : e;
+	}
+	return NULL;
+}
+
+int links_add(const rk_store* s, const char* url)
+{
+	char  p[1200];
+	int   lock = hl_lock(s), rc = 0;
+	char* t    = links_read(s, p, sizeof(p));
+	if (!links_line(t, url)) {
+		sbuf b;
+		sb_init(&b);
+		sb_puts(&b, t);
+		sb_puts(&b, url);
+		sb_putc(&b, '\n');
+		rc = write_file_atomic(p, b.s, b.len) ? -1 : 1;
+		sb_free(&b);
+	}
+	free(t);
+	hl_unlock(lock);
+	return rc;
+}
+
+int links_drop(const rk_store* s, const char* url)
+{
+	char  p[1200];
+	int   lock = hl_lock(s), rc = 0;
+	char* t    = links_read(s, p, sizeof(p));
+	char* l    = links_line(t, url);
+	if (l) {
+		char* e = l + strlen(url);
+		if (*e) e++;
+		memmove(l, e, strlen(e) + 1);
+		if (*t) rc = write_file_atomic(p, t, strlen(t));
+		else unlink(p);
+	}
+	free(t);
+	hl_unlock(lock);
+	return rc;
+}
+
+int links_count(const rk_store* s)
+{
+	char  p[1200];
+	int   n = 0;
+	char* t = links_read(s, p, sizeof(p));
+	for (char* c = t; *c; c++) n += *c == '\n';
+	free(t);
+	return n;
+}
+
+char* links_next(const rk_store* s, int skip)
+{
+	char  p[1200];
+	char* t = links_read(s, p, sizeof(p));
+	char* l = t;
+	while (skip-- > 0 && *l) {
+		l += strcspn(l, "\n");
+		if (*l) l++;
+	}
+	l[strcspn(l, "\n")] = '\0';
+	char* r = *l ? strdup(l) : NULL;
+	free(t);
+	return r;
 }

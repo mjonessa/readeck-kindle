@@ -132,6 +132,20 @@ int main(int argc, char** argv)
 		}
 		doc_free(&d);
 		free(html);
+	} else if (!strcmp(cmd, "links") && it) { /* web addresses in the article, with their words */
+		store_article_path(&st, it->id, p, sizeof(p));
+		char* html = read_file(p, NULL);
+		doc   d    = { 0 };
+		if (html) html_to_doc(html, &d);
+		for (size_t i = 0; i < d.n; i++)
+			for (size_t k = 0; k < d.v[i].nruns; k++) {
+				const run* r = &d.v[i].runs[k];
+				if (r->link) printf("%s\t%.*s\n", d.links[r->link - 1], (int) (r->end - r->start), d.v[i].text + r->start);
+			}
+		doc_free(&d);
+		free(html);
+	} else if (!strcmp(cmd, "tap-link") && argc >= 4) { /* what a tap on a link in the reader does */
+		printf("%d\n", links_add(&st, argv[3]));
 	} else if (!strcmp(cmd, "save") && argc >= 4) {
 		api_ctx a;
 		api_init(&a, &cfg, tmp);

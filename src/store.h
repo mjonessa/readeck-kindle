@@ -81,7 +81,7 @@ rk_item* store_add(rk_store* s, const char* id);
 void     store_remove(rk_store* s, const char* id);      /* drops metadata + files */
 bool     store_remove_sent(rk_store* s, const char* id); /* store_remove, unless it is on screen or a highlight is unsent (false) */
 void     store_reset(rk_store* s);                      /* empty the library: it's for another server or account now */
-int      store_unsent(const rk_store* s);               /* articles with changes or highlights not sent yet */
+int      store_unsent(const rk_store* s);               /* articles with changes or highlights not sent yet, and links */
 void     store_delete_files(rk_store* s, rk_item* it);  /* files only */
 /* The article on screen (NULL: none). A background sync leaves its files be until it's closed. */
 void     store_set_open(rk_store* s, const char* id);
@@ -102,6 +102,13 @@ void store_mark_archive(rk_store* s, rk_item* it);
 void store_set_favourite(rk_store* s, rk_item* it, bool fav);
 void store_change_label(rk_store* s, rk_item* it, const char* label, bool add);
 bool item_is_favourite(const rk_item* it);
+
+/* Links tapped in an article, waiting to be saved to Readeck: data/links, one on each line. Like
+ * highlights, changed on disk under the short lock, as the reader and a sync both do it. */
+int   links_add(const rk_store* s, const char* url);  /* 1: added, 0: was there already, -1: couldn't write */
+int   links_drop(const rk_store* s, const char* url); /* Readeck has it */
+int   links_count(const rk_store* s);
+char* links_next(const rk_store* s, int skip);        /* the skip-th one, NULL if there's none; free it */
 
 /* Highlights (Readeck annotations) */
 typedef struct {

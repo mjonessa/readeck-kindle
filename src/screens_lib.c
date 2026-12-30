@@ -105,7 +105,7 @@ int lib_build_visible(void)
 	}
 	if (!shuffle_key) shuffle_key = (long) time(NULL);
 	qsort(A.vis, A.nvis, sizeof(size_t), cmp_items);
-	A.hl_unsent = false;
+	A.hl_unsent = links_count(&A.st) > 0;
 	for (size_t i = 0; i < A.st.count && !A.hl_unsent; i++) A.hl_unsent = hl_any_pending(&A.st, A.st.items[i].id);
 	return (int) A.nvis;
 }

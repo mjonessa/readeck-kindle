@@ -59,6 +59,10 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 - **No WebP**: Readeck converts WebP to JPEG or PNG when it saves a page (`internal/bookmarks/archive.go`), so an article never has any.
 - Text is drawn a run per line, or word by word when justified.
 
+## Links in articles
+- A run of text on a link carries the link's number in `doc.links`; only http and https addresses count. A tap has to be on the word itself, since a tap anywhere else turns the page.
+- Tapped links wait in `data/links` (one on each line, changed under the short lock) and are sent first in a sync. 400 and 422 drop the link and say so; anything else keeps it for next time. They count as unsent changes, so switching server asks first.
+
 ## Search on the Kindle
 - `search.c` has no index: it parses every downloaded article (`html_to_doc`) and looks for the words in folded text (lower case, no accents, raised and lowered digits as digits). An article has to have every word, anywhere in its text, title, site, address, labels or notes. `fold` keeps where each byte came from, for the snippet and to find the page.
 - Not measured on a Kindle yet. The time grows with the number of articles.

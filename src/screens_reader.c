@@ -437,6 +437,37 @@ static void draw_select_bar(void)
 	}
 }
 
+/* The article a link goes to, if it's on the Kindle. "#part" at the end doesn't make it another. */
+static rk_item* linked_item(const char* url)
+{
+	size_t n = strcspn(url, "#");
+	while (n && url[n - 1] == '/') n--;
+	for (size_t i = 0; i < A.st.count; i++) {
+		const char* u = A.st.items[i].url;
+		size_t      m = strcspn(u, "#");
+		while (m && u[m - 1] == '/') m--;
+		if (m == n && !strncmp(u, url, n)) return &A.st.items[i];
+	}
+	return NULL;
+}
+
+static void draw_link_bar(void)
+{
+	const char* url = A.d.links[A.link - 1];
+	rk_item*    it  = linked_item(url);
+	bool        here = it && it->downloaded;
+	int         h = S(160), y = G.H - footer_h() - h - S(20), x = S(30), w = G.W - S(60);
+	gfx_fill(x + S(5), y + S(5), w, h, 0x00);
+	gfx_fill(x, y, w, h, 0xFF);
+	gfx_frame(x, y, w, h, S(2), 0x00);
+	gfx_text(x + S(14), y + S(12), w - S(28), here ? it->title : it ? "Already in Readeck" : "Link", TX_BOLD, S(16), AL_LEFT);
+	gfx_text_box(x + S(14), y + S(38), w - S(28), ui_line_h(S(14)) * 2, url, 0, S(14), false, false);
+	int bw = (w - S(28) - S(6)) / 2, by = y + h - S(62);
+	if (here) ui_button(x + S(14), by, bw, S(50), "Open it", BTN_PRIMARY, S(15), A_LINK_OPEN, 0);
+	else if (!it) ui_button(x + S(14), by, bw, S(50), "Save to Readeck", BTN_PRIMARY, S(15), A_LINK_SAVE, 0);
+	ui_button(x + S(14) + bw + S(6), by, bw, S(50), "Cancel", BTN_THIN, S(15), A_LINK_CANCEL, 0);
+}
+
 static void draw_note_keyboard(void)
 {
 	int kbh = S(250), y = G.H - kbh - S(150);
@@ -468,6 +499,7 @@ void reader_draw(void)
 	case OV_FONT: draw_font_sheet(); break;
 	case OV_LIGHT: draw_light_sheet(); break;
 	case OV_SELECT: draw_select_bar(); break;
+	case OV_LINK: draw_link_bar(); break;
 	case OV_KEYBOARD: draw_note_keyboard(); break;
 	default: break;
 	}
@@ -779,6 +811,20 @@ void reader_action(const hit* h, const in_event* ev)
 		app_redraw(false);
 		return;
 	}
+	if (A.ov == OV_LINK) {
+		const char* url = A.d.links[A.link - 1];
+		rk_item*    it  = linked_item(url);
+		A.ov            = OV_NONE;
+		if (h && h->action == A_LINK_OPEN && it) { reader_save(); reader_open(it); return; }
+		app_redraw(false);
+		if (h && h->action == A_LINK_SAVE) {
+			int rc = links_add(&A.st, url);
+			app_status(rc < 0 ? "Couldn't save the link: is the Kindle full?"
+			           : rc   ? "Saved. It goes to Readeck with the next sync."
+			                  : "That one is waiting for the next sync already.");
+		}
+		return;
+	}
 	if (A.ov == OV_KEYBOARD) {
 		if (h && h->action == A_SV_KEY) {
 			keyboard_type(A.note, sizeof(A.note), h->arg);
@@ -807,6 +853,15 @@ void reader_action(const hit* h, const in_event* ev)
 			A.sel_b0 = HR[hi].b0; A.sel_o0 = HR[hi].o0; A.sel_b1 = HR[hi].b1; A.sel_o1 = HR[hi].o1;
 			snprintf(A.sel_color, sizeof(A.sel_color), "%s", A.hl.v[HR[hi].idx].color);
 			A.ov = OV_SELECT;
+			app_redraw(false);
+			return;
+		}
+		const box* bx   = &A.L.boxes[bi]; /* the nearest word: for a link, the tap has to be on it, or it turns the page */
+		bool       on   = ev->x >= bx->x - S(4) && ev->x <= bx->x + bx->w + S(4) && ev->y >= bx->y - S(4) && ev->y <= bx->y + bx->h + S(4);
+		uint32_t   link = on ? block_link_at(&A.d.v[bx->block], bx->off) : 0;
+		if (link && linked_item(A.d.links[link - 1]) != cur()) { /* a link to a place in this very article isn't one to save */
+			A.link = link;
+			A.ov   = OV_LINK;
 			app_redraw(false);
 			return;
 		}

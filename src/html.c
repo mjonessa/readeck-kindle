@@ -40,6 +40,8 @@ void doc_free(doc* d)
 		free(d->v[i].raw);
 		free(d->v[i].src);
 	}
+	for (size_t i = 0; i < d->nlinks; i++) free(d->links[i]);
+	free(d->links);
 	free(d->v);
 	memset(d, 0, sizeof(*d));
 }
@@ -48,6 +50,13 @@ uint8_t block_flags_at(const block* b, size_t off)
 {
 	for (size_t i = 0; i < b->nruns; i++)
 		if (off >= b->runs[i].start && off < b->runs[i].end) return b->runs[i].flags;
+	return 0;
+}
+
+uint32_t block_link_at(const block* b, size_t off)
+{
+	for (size_t i = 0; i < b->nruns; i++)
+		if (off >= b->runs[i].start && off < b->runs[i].end) return b->runs[i].link;
 	return 0;
 }
 
@@ -151,6 +160,7 @@ typedef struct {
 	/* per-byte side tables for the block being collected */
 	uint8_t*   fl;
 	uint32_t*  rw;
+	uint32_t*  ln;   /* the link it belongs to */
 	size_t     cap;
 	char       cur_path[256];
 	uint32_t   cur_elem_raw;
@@ -163,6 +173,7 @@ typedef struct {
 	bool       space_pending;
 	uint32_t   space_raw;   /* where that space is, so a highlight ends with the word, not after the space */
 	int        bold, italic, mono, link;
+	uint32_t   link_id; /* 0: goes nowhere a browser would, e.g. to a footnote */
 
 	uint32_t   raw; /* global DOM text offset (UTF-16 units) */
 	frame      st[MAX_DEPTH];
@@ -195,7 +206,7 @@ static block_type current_type(const hp* s)
 static uint8_t cur_flags(const hp* s)
 {
 	return (uint8_t) ((s->bold ? S_BOLD : 0) | (s->italic ? S_ITALIC : 0) | ((s->mono || s->pre) ? S_MONO : 0) |
-	                  (s->link ? S_LINK : 0));
+	                  (s->link && s->link_id ? S_LINK : 0));
 }
 
 /* innermost open block-level element = where highlight offsets are anchored */
@@ -221,8 +232,10 @@ static void push_byte(hp* s, char c, uint8_t flags, uint32_t raw)
 		s->cap = s->cap ? s->cap * 2 : 256;
 		s->fl  = realloc(s->fl, s->cap);
 		s->rw  = realloc(s->rw, s->cap * sizeof(uint32_t));
-		if (!s->fl || !s->rw) abort();
+		s->ln  = realloc(s->ln, s->cap * sizeof(uint32_t));
+		if (!s->fl || !s->rw || !s->ln) abort();
 	}
+	s->ln[s->cur.len] = flags & S_LINK ? s->link_id : 0;
 	s->fl[s->cur.len] = flags;
 	s->rw[s->cur.len] = raw;
 	sb_putc(&s->cur, c);
@@ -237,9 +250,10 @@ static void splice(hp* s, size_t at, size_t n, const char* t, uint8_t flags)
 	memmove(s->cur.s + at + k, s->cur.s + at + n, tail);
 	memmove(s->fl + at + k, s->fl + at + n, tail);
 	memmove(s->rw + at + k, s->rw + at + n, tail * sizeof(uint32_t));
+	memmove(s->ln + at + k, s->ln + at + n, tail * sizeof(uint32_t));
 	memcpy(s->cur.s + at, t, k);
 	memset(s->fl + at, flags, k);
-	for (size_t i = 0; i < k; i++) s->rw[at + i] = raw;
+	for (size_t i = 0; i < k; i++) s->rw[at + i] = raw, s->ln[at + i] = flags & S_LINK ? s->link_id : 0;
 	s->cur.len            = at + k + tail;
 	s->cur.s[s->cur.len] = '\0';
 }
@@ -266,10 +280,10 @@ static void flush(hp* s)
 		for (size_t i = 0; i < b->len;) {
 			uint8_t f = s->fl[a + i];
 			size_t  j = i + 1;
-			while (j < b->len && s->fl[a + j] == f) j++;
+			while (j < b->len && s->fl[a + j] == f && s->ln[a + j] == s->ln[a + i]) j++;
 			if (f) {
 				b->runs = realloc(b->runs, (b->nruns + 1) * sizeof(run));
-				b->runs[b->nruns++] = (run){ (uint32_t) i, (uint32_t) j, f };
+				b->runs[b->nruns++] = (run){ (uint32_t) i, (uint32_t) j, f, s->ln[a + i] };
 			}
 			i = j;
 		}
@@ -376,6 +390,32 @@ static void get_attr(const char* attrs, size_t alen, const char* name, sbuf* out
 		}
 		return;
 	}
+}
+
+static uint32_t add_link(doc* d, const char* attrs, size_t alen)
+{
+	sbuf h, u;
+	sb_init(&h);
+	sb_init(&u);
+	get_attr(attrs, alen, "href", &h);
+	for (size_t i = 0; i < h.len; i++) { /* as a browser reads it: no line breaks, spaces escaped */
+		if (h.s[i] == ' ' && u.len) sb_puts(&u, "%20");
+		else if ((unsigned char) h.s[i] > ' ') sb_putc(&u, h.s[i]);
+	}
+	while (u.len >= 3 && !strcmp(u.s + u.len - 3, "%20")) u.s[u.len -= 3] = '\0';
+	uint32_t id = 0;
+	if (u.len && (!strncasecmp(u.s, "http://", 7) || !strncasecmp(u.s, "https://", 8))) {
+		if (d->nlinks && !strcmp(d->links[d->nlinks - 1], u.s)) id = (uint32_t) d->nlinks;
+		else {
+			d->links = realloc(d->links, (d->nlinks + 1) * sizeof(char*));
+			if (!d->links) abort();
+			d->links[d->nlinks++] = strdup(u.s);
+			id                    = (uint32_t) d->nlinks;
+		}
+	}
+	sb_free(&h);
+	sb_free(&u);
+	return id;
 }
 
 static void lower(char* t)
@@ -856,6 +896,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 		s->mono++;
 	} else if (!strcasecmp(name, "a")) {
 		s->link++;
+		s->link_id = add_link(s->d, attrs, alen);
 	} else if (is_tag(name, BLOCK_TAGS)) {
 		flush(s);
 	}
@@ -1042,6 +1083,7 @@ int html_to_doc(const char* html, doc* out)
 	sb_free(&s->cur);
 	free(s->fl);
 	free(s->rw);
+	free(s->ln);
 	free(s);
 	return 0;
 }

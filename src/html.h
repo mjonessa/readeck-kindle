@@ -30,6 +30,7 @@ enum { S_BOLD = 1, S_ITALIC = 2, S_MONO = 4, S_LINK = 8, S_MATH = 32 };
 typedef struct {
 	uint32_t start, end; /* byte range in block text */
 	uint8_t  flags;
+	uint32_t link; /* S_LINK: which of the doc's links, from 1 */
 } run;
 
 typedef struct {
@@ -56,12 +57,15 @@ typedef struct {
 	block* v;
 	size_t n, cap;
 	size_t total_len;
+	char** links; /* web addresses the text links to */
+	size_t nlinks;
 } doc;
 
 int     html_to_doc(const char* html, doc* out);
 block*  doc_add(doc* d, block_type t, int level, const char* text, size_t len);
 void    doc_free(doc* d);
 uint8_t block_flags_at(const block* b, size_t off);
+uint32_t block_link_at(const block* b, size_t off); /* 0: not on a link; else links[n - 1] */
 
 #define TABLE_COLS 32 /* wider tables are read cell by cell */
 

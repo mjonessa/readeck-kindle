@@ -222,8 +222,44 @@ static void keep_for_highlight(ctx* c, rk_item* it)
 	it->want_archive = it->archive_sent = true;
 }
 
+/* Links tapped in an article. They're pinned, like links saved in Browse. Readeck needs a moment to
+ * fetch the page, so the article itself usually comes with the next sync. */
+static int push_links(ctx* c)
+{
+	int   skip = 0;
+	char* url;
+	while ((url = links_next(c->st, skip))) {
+		char id[64] = "";
+		int  code   = api_save_link(&c->api, url, id, sizeof(id));
+		if (!code || code == 401 || code == 403) {
+			free(url);
+			return code ? (auth_failed(c, code), -2) : -1;
+		}
+		if (code >= 200 && code < 300) {
+			links_drop(c->st, url);
+			c->res->pushed++;
+			rk_item* it = id[0] ? store_find(c->st, id) : NULL;
+			if (id[0] && !it) it = store_add(c->st, id);
+			if (it) it->pinned = true;
+			slog(c, "link saved as %s", id);
+		} else if (code == 400 || code == 422) { /* it never will */
+			links_drop(c->st, url);
+			slog(c, "Readeck doesn't take %s: HTTP %d", url, code);
+			fail(c, "Readeck couldn't save a link you tapped: %.120s", url);
+		} else {
+			skip++;
+			slog(c, "saving a link: HTTP %d", code);
+			fail(c, "Readeck couldn't save a link right now (HTTP %d).", code);
+		}
+		free(url);
+	}
+	return 0;
+}
+
 static int push(ctx* c)
 {
+	int rc = push_links(c);
+	if (rc) { store_save(c->st); return rc; }
 	rk_store* st    = c->st;
 	int       total = 0, done = 0;
 	for (size_t i = 0; i < st->count; i++)
@@ -1147,8 +1183,8 @@ int sync_check_library(const rk_config* cfg, rk_store* st, const char* tmp_dir)
 static int refuse_other(ctx* c)
 {
 	int n = store_unsent(c->st);
-	fail(c, "This Kindle still has unsent changes in %d article%s for %s. To let them go and switch, connect again in Device → Server.",
-	     n, n == 1 ? "" : "s", c->st->owner_server[0] ? c->st->owner_server : "another account");
+	fail(c, "This Kindle still has unsent changes in %d article%s%s for %s. To let them go and switch, connect again in Device → Server.",
+	     n, n == 1 ? "" : "s", links_count(c->st) ? " or saved links" : "", c->st->owner_server[0] ? c->st->owner_server : "another account");
 	slog(c, "the library is for %s (%s), not %s", c->st->owner_server, c->st->owner_account, c->cfg->server);
 	return -2;
 }
@@ -1165,6 +1201,7 @@ static int refresh_highlights(ctx* c)
 
 static void count_pending(ctx* c)
 {
+	c->res->pending += links_count(c->st);
 	for (size_t i = 0; i < c->st->count; i++) c->res->pending += item_pending(&c->st->items[i]);
 }
 

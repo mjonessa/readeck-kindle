@@ -703,6 +703,18 @@ void ts_draw_page(const doc* d, const ts_layout* l, size_t page, ts_hl_cb hl, vo
 		}
 	}
 
+	/* a thin line under links */
+	for (size_t i = a; i < z; i++) {
+		const box* bx = &l->boxes[i];
+		uint32_t   id = bx->kind == BX_TEXT ? block_link_at(&d->v[bx->block], bx->off) : 0;
+		if (!id) continue;
+		const box* nx  = i + 1 < z ? &l->boxes[i + 1] : NULL;
+		bool       on  = nx && nx->kind == BX_TEXT && nx->line == bx->line && nx->block == bx->block && nx->x > bx->x &&
+		          block_link_at(&d->v[nx->block], nx->off) == id;
+		int        y   = bx->y + bx->ty + bx->px + bx->px / 8;
+		gfx_fill(bx->x, y < bx->y + bx->h - 2 ? y : bx->y + bx->h - 2, on ? nx->x - bx->x : bx->w, G.dpi >= 300 ? 2 : 1, 0x77);
+	}
+
 	for (size_t i = a; i < z;) {
 		const box* bx = &l->boxes[i];
 		if (bx->kind == BX_HR) { gfx_fill(bx->x, bx->y, bx->w, bx->h, 0x77); i++; continue; }

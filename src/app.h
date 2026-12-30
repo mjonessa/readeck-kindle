@@ -37,6 +37,7 @@ typedef enum {
 	OV_TEXT,        /* reading settings */
 	OV_LIGHT,       /* frontlight */
 	OV_SELECT,      /* highlight toolbar */
+	OV_LINK,        /* reader: a tapped link */
 	OV_KEYBOARD,    /* note editor in the reader */
 	OV_COLLECTION,  /* pick a Readeck collection for the sync rule */
 	OV_INPUT,       /* type a search or a link to save (library, Browse, Contents) */
@@ -79,7 +80,7 @@ typedef struct {
 	size_t    lib_page;
 	size_t*   vis;
 	size_t    nvis;
-	bool      hl_unsent;   /* some highlight is waiting to go up */
+	bool      hl_unsent;   /* some highlight or link is waiting to go up */
 	char      item_id[64]; /* item for OV_ITEM / labels */
 	int       label_for;
 	size_t    label_page;
@@ -131,6 +132,7 @@ typedef struct {
 	int       contents_tab;   /* 0 headings, 1 highlights, 2 find */
 	char      find[200];      /* what to find in this article */
 	size_t    contents_page;
+	uint32_t  link;           /* OV_LINK: which of the article's links */
 	bool      came_from_end;
 } app_t;
 
@@ -159,7 +161,7 @@ enum {
 	/* reader */
 	A_RD_LIBRARY = 700, A_RD_CONTENTS, A_RD_TEXT, A_RD_LIGHT, A_RD_FINISH, A_RD_ARCHIVE, A_RD_SLIDER, A_RD_START,
 	A_TX_ROW, A_TX_DONE, A_FONT_PICK, A_FONT_BACK, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
-	A_SEL_COLOR, A_SEL_SAVE, A_SEL_NOTE, A_SEL_CANCEL, A_SEL_REMOVE,
+	A_SEL_COLOR, A_SEL_SAVE, A_SEL_NOTE, A_SEL_CANCEL, A_SEL_REMOVE, A_LINK_SAVE, A_LINK_OPEN, A_LINK_CANCEL,
 	A_CT_BACK, A_CT_TAB, A_CT_GO, A_CT_GOTO, A_CT_PREV, A_CT_NEXT, A_CT_FIND,
 	A_END_ARCHIVE, A_END_READ, A_END_LEAVE, A_END_FAV, A_END_BACK, A_END_NEXT,
 	A_LOG_BACK,
