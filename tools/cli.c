@@ -7,6 +7,7 @@
  */
 #include "../src/api.h"
 #include "../src/config.h"
+#include "../src/html.h"
 #include "../src/store.h"
 #include "../src/sync.h"
 
@@ -114,6 +115,22 @@ int main(int argc, char** argv)
 				hl_put(&st, it->id, &h.v[i], NULL);
 			}
 		hl_free(&h);
+	} else if (!strcmp(cmd, "text") && it) { /* the article as the reader sees it, a line for each block */
+		static const char* const T[B__COUNT] = { "title", "meta", "p", "h1", "h2", "h3", "li", "quote", "pre", "caption", "math", "hr", "img" };
+		store_article_path(&st, it->id, p, sizeof(p));
+		char* html = read_file(p, NULL);
+		doc   d    = { 0 };
+		if (html) html_to_doc(html, &d);
+		for (size_t i = 0; i < d.n; i++) {
+			const block* b = &d.v[i];
+			printf("%s", T[b->type]);
+			if (b->cell.table) printf(" %u:%d,%d+%d%s", b->cell.table, b->cell.row, b->cell.col, b->cell.span, b->cell.head ? "h" : "");
+			printf(" %s|", b->path);
+			for (const char* c = b->text; *c; c++) putchar(*c == '\n' ? '~' : *c);
+			putchar('\n');
+		}
+		doc_free(&d);
+		free(html);
 	} else if (!strcmp(cmd, "save") && argc >= 4) {
 		api_ctx a;
 		api_init(&a, &cfg, tmp);

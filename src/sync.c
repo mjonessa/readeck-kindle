@@ -7,6 +7,7 @@
  * 4. fetch  article HTML (+ images, + highlights) for kept items not on the Kindle yet;
  *           drop the files of items that are no longer kept
  */
+#define _GNU_SOURCE /* memmem */
 #include "sync.h"
 
 #include "api.h"

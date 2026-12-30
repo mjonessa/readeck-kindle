@@ -644,4 +644,40 @@ download_images = false"
 runn | grep -q "rc=0 .*downloaded=25" || fail "batched sync without images"
 [ "$(nimg bm110)" = 0 ] || fail "images came though they're off"
 
+echo "37. tables keep their rows and columns, formulas are readable"
+python3 - >"$T/art37" <<'EOF'
+import json
+frac = "<mfrac><mrow><mo>−</mo><mi>b</mi><mo>±</mo><msqrt><mrow><msup><mi>b</mi><mn>2</mn></msup><mo>−</mo><mn>4</mn><mi>a</mi><mi>c</mi></mrow></msqrt></mrow><mrow><mn>2</mn><mi>a</mi></mrow></mfrac>"
+print(json.dumps({"bm119": {"_html": "<section>"
+    "<table><caption>Cap</caption><tr><th>A</th><th>B</th><th>C</th></tr>"
+    "<tr><td rowspan='2'>one</td><td colspan=\"2\">wide</td></tr><tr><td><p>x</p><p>y</p></td><td></td></tr></table>"
+    "<table><tr><td>page <table><tr><td>in</td><td>ner</td></tr></table></td></tr></table>"
+    f"<math display='block'><semantics><mrow><mi>x</mi><mo>=</mo>{frac}</mrow><annotation>x=\\frac</annotation></semantics></math>"
+    "<p>So <math><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>N</mi></munderover><msub><mi>w</mi><mi>i</mi></msub></math>, "
+    "10<sup>-5</sup> m, H<sub>2</sub>O, the 1<sup>st</sup>.</p><p>last <math><mi>q</mi></p><p>end</p></section>"}}))
+EOF
+curl -s -XPOST "localhost:$PORT/_set" -d @"$T/art37" >/dev/null
+fresh "rule = newest
+rule_count = 1"
+runn | grep -q "downloaded=1" || fail "article with tables"
+"$CLI" "$N" text bm119 >"$T/got37"
+cat >"$T/want37" <<'EOF'
+caption section/table/caption|Cap
+p 1:0,0+1h section/table/tr/th|A
+p 1:0,1+1h section/table/tr/th[2]|B
+p 1:0,2+1h section/table/tr/th[3]|C
+p 1:1,0+1 section/table/tr[2]/td|one
+p 1:1,1+2 section/table/tr[2]/td[2]|wide
+p 1:2,1+1 section/table/tr[3]/td/p|x
+p 1:2,1+1 section/table/tr[3]/td/p[2]|y
+p section/table[2]/tr/td|page
+p 3:0,0+1 section/table[2]/tr/td/table/tr/td|in
+p 3:0,1+1 section/table[2]/tr/td/table/tr/td[2]|ner
+math section|x = (−b ± √(b² − 4ac))/(2a)
+p section/p|So ∑ᵢ₌₁^N wᵢ, 10⁻⁵ m, H₂O, the 1st.
+p section/p[2]|last q
+p section/p[3]|end
+EOF
+diff "$T/want37" "$T/got37" || fail "tables or formulas"
+
 echo "all sync tests passed"

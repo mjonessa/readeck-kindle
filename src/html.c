@@ -128,6 +128,23 @@ typedef struct {
 	int nkids;
 } frame;
 
+#define MATH_DEPTH 32
+
+typedef struct {
+	char   tag[16];
+	int    kids;
+	int    tokens; /* identifiers, numbers and operators inside */
+	size_t start;  /* where its text begins in cur */
+	bool   op;     /* it is, or ends with, an operator */
+	bool   name;   /* it's a word, such as "log" */
+} mframe;
+
+typedef struct {
+	uint32_t id; /* 0: read cell by cell, e.g. because it holds another table */
+	int      row, col;
+	int      until[TABLE_COLS]; /* a rowspan covers this column up to this row */
+} tframe;
+
 typedef struct {
 	doc*       d;
 	sbuf       cur;
@@ -151,10 +168,22 @@ typedef struct {
 	frame      st[MAX_DEPTH];
 	int        depth, over; /* over: elements open beyond MAX_DEPTH, not in st */
 	char       marker[20];  /* a list item's bullet or number, waiting for its first text */
+
+	tframe     tb[4];
+	int        tables;      /* open <table>s; those past the 4th aren't in tb */
+	uint32_t   last_table;
+	cell_info  cell;        /* the cell we're in */
+
+	bool       math, math_block, math_gap; /* gap: what follows needs a space, unless it's an operator */
+	mframe     mf[MATH_DEPTH];
+	int        mdepth, mover;
+	size_t     math_start;
+	size_t     sup_at;      /* where an open <sup> or <sub> began */
 } hp;
 
 static block_type current_type(const hp* s)
 {
+	if (s->math_block) return B_MATH;
 	if (s->heading) return s->heading <= 1 ? B_H1 : s->heading == 2 ? B_H2 : B_H3;
 	if (s->pre) return B_PRE;
 	if (s->in_caption) return B_CAPTION;
@@ -199,6 +228,22 @@ static void push_byte(hp* s, char c, uint8_t flags, uint32_t raw)
 	sb_putc(&s->cur, c);
 }
 
+/* Put text in the middle of what's being collected, or in place of the n bytes there */
+static void splice(hp* s, size_t at, size_t n, const char* t, uint8_t flags)
+{
+	size_t   k = strlen(t), tail = s->cur.len - at - n, grow = k > n ? k - n : 0;
+	uint32_t raw = at < s->cur.len ? s->rw[at] : s->raw;
+	for (size_t i = 0; i < grow; i++) push_byte(s, ' ', 0, s->raw);
+	memmove(s->cur.s + at + k, s->cur.s + at + n, tail);
+	memmove(s->fl + at + k, s->fl + at + n, tail);
+	memmove(s->rw + at + k, s->rw + at + n, tail * sizeof(uint32_t));
+	memcpy(s->cur.s + at, t, k);
+	memset(s->fl + at, flags, k);
+	for (size_t i = 0; i < k; i++) s->rw[at + i] = raw;
+	s->cur.len            = at + k + tail;
+	s->cur.s[s->cur.len] = '\0';
+}
+
 static void synth(hp* s, const char* t);
 
 static void flush(hp* s)
@@ -213,6 +258,7 @@ static void flush(hp* s)
 		block*     b     = doc_add(s->d, ty, level, t + a, len - a);
 		free(b->path);
 		b->path = strdup(s->cur_path);
+		b->cell = s->cell;
 		b->raw  = malloc((b->len + 1) * sizeof(uint32_t));
 		for (size_t i = 0; i < b->len; i++) b->raw[i] = s->rw[a + i] - s->cur_elem_raw;
 		b->raw[b->len] = (len < s->cur.len ? s->rw[len] : s->space_pending ? s->space_raw : s->raw) - s->cur_elem_raw;
@@ -228,7 +274,7 @@ static void flush(hp* s)
 			i = j;
 		}
 	}
-	s->cur.len = 0;
+	s->cur.len = s->sup_at = 0;
 	if (s->cur.s) s->cur.s[0] = '\0';
 	s->space_pending = false;
 	s->have_path     = false;
@@ -240,20 +286,20 @@ static int utf16_units(unsigned char lead)
 	return (lead >= 0xF0) ? 2 : 1;
 }
 
+static void math_char(hp* s, char c, bool blank, uint32_t raw);
+static void put_marker(hp* s);
+
 static void text_char(hp* s, char c)
 {
 	uint32_t raw_here = s->raw;
 	s->raw += (uint32_t) utf16_units((unsigned char) c);
 	if (s->skip) return;
 	bool blank = c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f';
-	if (s->marker[0] && !blank && !s->pre) { /* now, not at <li>: "<li><p>text" is one line, not two */
-		char m[20];
-		snprintf(m, sizeof(m), "%s", s->marker);
-		s->marker[0]     = '\0';
-		s->space_pending = false;
-		uint32_t now     = s->raw;
-		s->raw           = raw_here;
-		synth(s, m);
+	if (s->math) { math_char(s, c, blank, raw_here); return; }
+	if (!blank && !s->pre) { /* now, not at <li>: "<li><p>text" is one line, not two */
+		uint32_t now = s->raw;
+		s->raw       = raw_here;
+		put_marker(s);
 		s->raw = now;
 	}
 	note_path(s);
@@ -284,6 +330,16 @@ static void synth(hp* s, const char* t)
 	while (*t) push_byte(s, *t++, 0, s->raw);
 }
 
+static void put_marker(hp* s)
+{
+	if (!s->marker[0]) return;
+	char m[20];
+	snprintf(m, sizeof(m), "%s", s->marker);
+	s->marker[0]     = '\0';
+	s->space_pending = false;
+	synth(s, m);
+}
+
 static bool is_tag(const char* name, const char* const* list)
 {
 	for (; *list; list++)
@@ -293,12 +349,12 @@ static bool is_tag(const char* name, const char* const* list)
 
 static const char* const BLOCK_TAGS[] = { "p",       "div",   "section", "article", "header", "footer", "main",
 	                                  "aside",   "figure", "table",   "tr",      "dl",     "dt",     "dd",
-	                                  "details", "summary", "nav",    "address", "center", NULL };
+	                                  "details", "summary", "nav",    "address", "center", "caption", NULL };
 static const char* const SKIP_TAGS[]  = { "script", "style", "noscript", "svg", "head", "iframe",
-	                                  "button", "form",  "template", "math", "select", NULL };
+	                                  "button", "form",  "template", "select", NULL };
 static const char* const VOID_TAGS[]  = { "br", "hr", "img", "meta", "link", "input", "source", "wbr", "col", "area", "base", "track", NULL };
 static const char* const ANCHOR_TAGS[] = { "p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "pre",
-	                                   "figcaption", "td", "th", "dt", "dd", "div", "section", "article", NULL };
+	                                   "figcaption", "caption", "td", "th", "dt", "dd", "div", "section", "article", NULL };
 
 static void get_attr(const char* attrs, size_t alen, const char* name, sbuf* out)
 {
@@ -379,13 +435,355 @@ static bool is_any(const char* n, const char* a, const char* b, const char* c)
 	return !strcasecmp(n, a) || (b && !strcasecmp(n, b)) || (c && !strcasecmp(n, c));
 }
 
+/* ---- tables ---- */
+
+static int attr_num(const char* attrs, size_t alen, const char* name)
+{
+	sbuf v;
+	sb_init(&v);
+	get_attr(attrs, alen, name, &v);
+	int n = v.len ? atoi(v.s) : 1;
+	sb_free(&v);
+	return n < 1 ? 1 : n > 1000 ? 1000 : n;
+}
+
+static tframe* cur_table(hp* s) { return s->tables >= 1 && s->tables <= 4 ? &s->tb[s->tables - 1] : NULL; }
+
+/* Not a table to lay out after all: its cells become ordinary paragraphs */
+static void table_flat(hp* s, tframe* t)
+{
+	for (size_t i = s->d->n; t->id && i > 0; i--)
+		if (s->d->v[i - 1].cell.table == t->id) memset(&s->d->v[i - 1].cell, 0, sizeof(cell_info));
+	t->id = 0;
+}
+
+static void table_open(hp* s)
+{
+	flush(s);
+	if (cur_table(s)) table_flat(s, cur_table(s)); /* the outer one was for page layout, usually */
+	memset(&s->cell, 0, sizeof(s->cell));
+	s->tables++;
+	tframe* t = cur_table(s);
+	if (!t) return;
+	memset(t, 0, sizeof(*t));
+	t->id  = ++s->last_table;
+	t->row = -1;
+}
+
+static void cell_open(hp* s, bool head, const char* attrs, size_t alen)
+{
+	flush(s);
+	memset(&s->cell, 0, sizeof(s->cell));
+	tframe* t = cur_table(s);
+	if (!t || !t->id) return;
+	if (t->row < 0) t->row = 0; /* a cell without a row */
+	while (t->col < TABLE_COLS && t->until[t->col] > t->row) t->col++;
+	int span = attr_num(attrs, alen, "colspan"), rows = attr_num(attrs, alen, "rowspan");
+	if (t->col + span > TABLE_COLS || t->row > 30000) { table_flat(s, t); return; }
+	s->cell = (cell_info){ t->id, (int16_t) t->row, (int16_t) t->col, (int16_t) span, head };
+	for (int i = 0; i < span; i++) t->until[t->col++] = t->row + rows;
+}
+
+/* ---- maths ----
+ * MathML becomes a line of text: fractions as a/b, roots as √x, exponents and indices with the
+ * superscript and subscript characters where there are any, else x^(...) and x_(...). */
+
+static const char* script_char(uint32_t cp, bool up)
+{
+	static const struct { uint32_t cp; const char *sup, *sub; } T[] = {
+		{ '0', "⁰", "₀" }, { '1', "¹", "₁" }, { '2', "²", "₂" }, { '3', "³", "₃" }, { '4', "⁴", "₄" },
+		{ '5', "⁵", "₅" }, { '6', "⁶", "₆" }, { '7', "⁷", "₇" }, { '8', "⁸", "₈" }, { '9', "⁹", "₉" },
+		{ '+', "⁺", "₊" }, { '-', "⁻", "₋" }, { 0x2212, "⁻", "₋" }, { '=', "⁼", "₌" }, { '(', "⁽", "₍" }, { ')', "⁾", "₎" },
+		{ 'n', "ⁿ", "ₙ" }, { 'i', "ⁱ", "ᵢ" }, { 'a', "ᵃ", "ₐ" }, { 'b', "ᵇ", NULL }, { 'c', "ᶜ", NULL }, { 'd', "ᵈ", NULL },
+		{ 'e', "ᵉ", "ₑ" }, { 't', "ᵗ", "ₜ" }, { 'x', "ˣ", "ₓ" }, { 'o', NULL, "ₒ" }, { 'j', NULL, "ⱼ" }, { 'k', NULL, "ₖ" },
+		{ 'm', NULL, "ₘ" }, { 'p', NULL, "ₚ" }, { 's', NULL, "ₛ" }, { 'l', NULL, "ₗ" }, { 'r', NULL, "ᵣ" }, { 'u', NULL, "ᵤ" },
+		{ 0x2032, "′", NULL }, { 0x2033, "″", NULL }, { '\'', "′", NULL },
+	};
+	for (size_t i = 0; i < sizeof(T) / sizeof(T[0]); i++)
+		if (T[i].cp == cp) return up ? T[i].sup : T[i].sub;
+	return NULL;
+}
+
+static uint32_t cp_at(const char* p, size_t n, size_t* len)
+{
+	unsigned char c = (unsigned char) *p;
+	size_t        l = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
+	if (l > n) l = n;
+	uint32_t cp = l == 1 ? c : c & (0x7F >> l);
+	for (size_t i = 1; i < l; i++) cp = (cp << 6) | ((unsigned char) p[i] & 0x3F);
+	*len = l;
+	return cp;
+}
+
+/* Raise (or lower) the text from `at` on. False when some of it has no such character. */
+static bool raise_text(hp* s, size_t at, bool up)
+{
+	for (size_t i = at, l; i < s->cur.len; i += l) {
+		uint32_t cp = cp_at(s->cur.s + i, s->cur.len - i, &l);
+		if (cp != ' ' && !script_char(cp, up)) return false;
+	}
+	for (size_t i = at, l; i < s->cur.len;) {
+		uint32_t    cp = cp_at(s->cur.s + i, s->cur.len - i, &l);
+		const char* t  = cp == ' ' ? "" : script_char(cp, up); /* "n + 1" is closed up there */
+		splice(s, i, l, t, (uint8_t) ((s->fl[i] & ~S_ITALIC) | S_MATH));
+		i += strlen(t);
+	}
+	return true;
+}
+
+static void math_script(hp* s, const mframe* f, bool up)
+{
+	if (f->start >= s->cur.len || raise_text(s, f->start, up)) return;
+	size_t l;
+	cp_at(s->cur.s + f->start, s->cur.len - f->start, &l);
+	bool one = f->start + l == s->cur.len;
+	splice(s, f->start, 0, one ? (up ? "^" : "_") : up ? "^(" : "_(", S_MATH);
+	if (!one) splice(s, s->cur.len, 0, ")", S_MATH);
+	else s->math_gap = true;
+}
+
+static void math_group(hp* s, const mframe* f)
+{
+	if (f->tokens < 2) return;
+	splice(s, f->start, 0, "(", S_MATH);
+	splice(s, s->cur.len, 0, ")", S_MATH);
+}
+
+static bool ends_with(const hp* s, size_t from, const char* chars) /* ASCII ones */
+{
+	return s->cur.len > from && strchr(chars, s->cur.s[s->cur.len - 1]);
+}
+
+/* A child of `p` is complete: do what the parent does with its first, second or third one */
+static void math_child(hp* s, mframe* p, const mframe* f)
+{
+	int k = ++p->kids;
+	p->op = f->op;
+#define IS(name) (!strcmp(p->tag, name))
+	if (IS("mfrac")) {
+		math_group(s, f);
+		if (k == 1) splice(s, s->cur.len, 0, "/", S_MATH);
+	} else if (IS("msup") || IS("mover")) {
+		if (k == 2 && !(IS("mover") && f->op)) math_script(s, f, true); /* an operator above is an accent */
+	} else if (IS("msub") || IS("munder")) {
+		if (k == 2) math_script(s, f, false);
+	} else if (IS("msubsup") || IS("munderover")) {
+		if (k > 1) math_script(s, f, k == 3);
+	} else if (IS("mroot")) {
+		if (k == 1) math_group(s, f);
+		else { /* the 3rd root of x is x^(1/3): the index comes after the base in the text too */
+			splice(s, f->start, 0, "^(1/", S_MATH);
+			splice(s, s->cur.len, 0, ")", S_MATH);
+		}
+	}
+	if (k == 1) p->name = f->name;
+	else s->math_gap = IS("mfrac") || IS("munder") || (IS("munderover") && k == 3) || (p->name && !IS("mrow")) || (s->math_gap && !IS("munderover") && !IS("msubsup"));
+	p->tokens += f->tokens;
+	if (k > 1 && (IS("mfrac") || IS("mroot"))) p->op = false;
+}
+
+static bool math_token(const char* t)
+{
+	static const char* const T[] = { "mi", "mn", "mo", "mtext", "ms", NULL };
+	return is_tag(t, T);
+}
+
+static void math_char(hp* s, char c, bool blank, uint32_t raw)
+{
+	if (!s->mdepth || s->mover) return;
+	const mframe* f = &s->mf[s->mdepth - 1];
+	if (!math_token(f->tag)) return; /* spaces between the tags */
+	if (blank) {
+		if (strcmp(f->tag, "mtext") || s->cur.len == 0 || s->cur.s[s->cur.len - 1] == ' ') return;
+		c = ' ';
+	}
+	push_byte(s, c, (uint8_t) ((cur_flags(s) & ~S_ITALIC) | S_MATH), raw);
+}
+
+/* Letters from the "mathematical alphanumerics", and the few symbols our font lacks */
+static void math_plain(hp* s, size_t at)
+{
+	for (size_t i = at, l; i < s->cur.len;) {
+		uint32_t    cp = cp_at(s->cur.s + i, s->cur.len - i, &l);
+		const char* t  = NULL;
+		char        b[8];
+		sbuf        u;
+		if (cp >= 0x1D400 && cp < 0x1D6A4) { b[0] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"[(cp - 0x1D400) % 52]; b[1] = 0; t = b; }
+		else if (cp >= 0x1D7CE && cp < 0x1D800) { b[0] = (char) ('0' + (cp - 0x1D7CE) % 10); b[1] = 0; t = b; }
+		else if (cp >= 0x1D6A8 && cp < 0x1D7CA) {
+			uint32_t k = (cp - 0x1D6A8) % 58;
+			sb_init(&u);
+			put_cp(&u, k < 25 ? 0x391 + k : k == 25 ? 0x2207 : k < 51 ? 0x3B1 + k - 26 : k == 51 ? 0x2202 : 0x3B8);
+			snprintf(b, sizeof(b), "%s", u.s);
+			sb_free(&u);
+			t = b;
+		} else if (cp == 0x22EF || cp == 0x22EE || cp == 0x22F1) t = "…";
+		else if (cp == 0x226A) t = "<<";
+		else if (cp == 0x226B) t = ">>";
+		else if (cp == 0x2113) t = "l";
+		else if (cp == 0x2205) t = "Ø";
+		else if (cp == 0x20D7) t = "→";
+		else if (cp >= 0x2061 && cp <= 0x2064) t = ""; /* "apply", "times", "comma", "plus", all invisible */
+		if (!t) { i += l; continue; }
+		splice(s, i, l, t, s->fl[i]);
+		i += strlen(t);
+	}
+}
+
+static void math_token_end(hp* s, mframe* f)
+{
+	math_plain(s, f->start);
+	size_t n = s->cur.len - f->start, l;
+	if (!n) return;
+	const char* t = s->cur.s + f->start;
+	bool        first = f->start == s->math_start;
+	char        before = first ? '(' : s->cur.s[f->start - 1];
+	if (!strcmp(f->tag, "mo")) {
+		/* + and − may be signs; the others always stand between two things */
+		static const char* const SIGN[]   = { "+", "-", "−", "±", "∓", "*", "∗", NULL };
+		static const char* const SPACED[] = { "=", "<", ">", "≤", "≥", "≠", "≈", "≡", "∼", "≃", "≅", "∝", "→", "←", "↔", "⇒", "⇐", "⇔",
+			                                  "∈", "∉", "⊂", "⊆", "⊃", "∪", "∩", "∧", "∨", "×", "⋅", "·", "÷", "∘", "⊕", "⊗", "<<", ">>",
+			                                  ":=", "↦", "⟶", "⟹", "∣", "⊥", "∥", NULL };
+		static const char* const GROUPS[] = { "mrow", "math", "mstyle", "mtd", "mpadded", "mfenced", "semantics", NULL };
+		const mframe* p     = s->mdepth > 1 ? &s->mf[s->mdepth - 2] : NULL;
+		bool          group = !p || is_tag(p->tag, GROUPS), blank = before == ' ' || before == '\n';
+		int           bars  = 0; /* the 2nd | closes what the 1st opened */
+		for (size_t i = s->math_start; i < f->start; i++) bars += s->cur.s[i] == '|';
+		if (before == '|' && bars % 2 == 0) before = ')';
+		bool closing = strchr(")]}", *t) || (*t == '|' && bars % 2);
+		bool sign    = blank || strchr("([{,^/|", before) || !p || p->kids == 0 || p->op;
+		if (group && (is_tag(t, SPACED) || (is_tag(t, SIGN) && !sign))) {
+			splice(s, s->cur.len, 0, " ", S_MATH);
+			if (!blank && !first) splice(s, f->start, 0, " ", S_MATH);
+		} else if (!strcmp(t, ",") || !strcmp(t, ";")) splice(s, s->cur.len, 0, " ", S_MATH);
+		s->math_gap = false;
+		f->op     = !closing;
+		f->tokens = 1;
+		return;
+	}
+	f->tokens = 1;
+	/* names such as "sin" stand apart from what's next to them */
+	cp_at(t, n, &l);
+	bool name = !strcmp(f->tag, "mi") && n > l, letter = !strcmp(f->tag, "mi") && !name;
+	bool word = isalnum((unsigned char) before) || (unsigned char) before >= 0x80 || before == ')';
+	bool ital = letter && (isalpha((unsigned char) *t) || ((unsigned char) *t >= 0xCE && (unsigned char) *t <= 0xCF));
+	if (ital)
+		for (size_t i = f->start; i < s->cur.len; i++) s->fl[i] |= S_ITALIC;
+	const mframe* p = s->mdepth > 1 ? &s->mf[s->mdepth - 2] : NULL;
+	bool inline_group = p && (!strcmp(p->tag, "mrow") || !strcmp(p->tag, "math") || !strcmp(p->tag, "mstyle") || !strcmp(p->tag, "mtd"));
+	if (inline_group && p->kids && !p->op && word && (name || !strcmp(f->tag, "mtext"))) splice(s, f->start, 0, " ", S_MATH);
+	f->op = false;
+	f->name     = name;
+	s->math_gap = name && inline_group;
+}
+
+static void math_open(hp* s, const char* name, const char* attrs, size_t alen, bool self_closing)
+{
+	if (is_any(name, "annotation", "annotation-xml", NULL) || s->skip) { /* the TeX it was made from */
+		if (!self_closing) s->skip++;
+		return;
+	}
+	if (s->mdepth == MATH_DEPTH || s->mover) { if (!self_closing) s->mover++; return; }
+	mframe* p = s->mdepth ? &s->mf[s->mdepth - 1] : NULL;
+	mframe* f = &s->mf[s->mdepth++];
+	if (s->math_gap && !is_any(name, "mo", "mrow", "mstyle")) {
+		if (!ends_with(s, s->math_start, " ")) splice(s, s->cur.len, 0, " ", S_MATH);
+		s->math_gap = false;
+	}
+	memset(f, 0, sizeof(*f));
+	snprintf(f->tag, sizeof(f->tag), "%s", name);
+	lower(f->tag);
+	f->start = s->cur.len;
+	if (p && !strcmp(p->tag, "mtable") && p->kids) {
+		if (s->math_block && s->mdepth <= 4 && !ends_with(s, s->math_start, "([{|")) splice(s, s->cur.len, 0, "\n", 0);
+		else splice(s, s->cur.len, 0, "; ", S_MATH);
+	} else if (p && !strcmp(p->tag, "mtr") && p->kids && !ends_with(s, s->math_start, " \n")) splice(s, s->cur.len, 0, " ", S_MATH);
+	else if (!strcmp(f->tag, "msqrt")) splice(s, s->cur.len, 0, "√", S_MATH);
+	else if (!strcmp(f->tag, "mspace") && s->cur.len > s->math_start && !ends_with(s, s->math_start, " (\n")) splice(s, s->cur.len, 0, " ", S_MATH);
+	else if (!strcmp(f->tag, "mfenced")) {
+		sbuf o;
+		sb_init(&o);
+		get_attr(attrs, alen, "open", &o);
+		splice(s, s->cur.len, 0, o.len ? o.s : "(", S_MATH);
+		sb_free(&o);
+	}
+	f->start = s->cur.len;
+}
+
+static bool is_heading(const char* n);
+
+static void math_close(hp* s, const char* name)
+{
+	if (s->skip) { s->skip--; return; }
+	if (s->mover) { s->mover--; return; }
+	char t[16];
+	snprintf(t, sizeof(t), "%s", name);
+	lower(t);
+	int i = s->mdepth - 1;
+	while (i >= 0 && strcmp(s->mf[i].tag, t)) i--;
+	if (i < 0) return;
+	while (s->mdepth > i) {
+		mframe* f = &s->mf[s->mdepth - 1];
+		if (math_token(f->tag)) math_token_end(s, f);
+		else if (!strcmp(f->tag, "msqrt")) math_group(s, f);
+		else if (!strcmp(f->tag, "mfenced")) splice(s, s->cur.len, 0, ")", S_MATH), f->tokens = 1;
+		s->mdepth--;
+		if (s->mdepth) math_child(s, &s->mf[s->mdepth - 1], f);
+	}
+	if (s->mdepth) return;
+	s->math = false;
+	while (s->cur.len > s->math_start && s->cur.s[s->cur.len - 1] == ' ') s->cur.s[--s->cur.len] = '\0';
+	if (s->math_block) {
+		flush(s);
+		s->math_block = false;
+	}
+}
+
+static void math_begin(hp* s, const char* attrs, size_t alen)
+{
+	sbuf d;
+	sb_init(&d);
+	get_attr(attrs, alen, "display", &d);
+	bool block = d.len && !strcasecmp(d.s, "block") && !s->heading && !s->in_caption;
+	sb_free(&d);
+	put_marker(s);
+	if (block) {
+		flush(s);
+		s->math_block = true;
+	}
+	note_path(s);
+	if (s->space_pending && s->cur.len && s->cur.s[s->cur.len - 1] != '\n') push_byte(s, ' ', 0, s->space_raw);
+	s->space_pending = false;
+	s->math          = true;
+	s->math_gap      = false;
+	s->mdepth = s->mover = 0;
+	s->math_start        = s->cur.len;
+	math_open(s, "math", attrs, alen, false);
+}
+
+/* A formula that isn't closed ends where the paragraph does */
+static bool in_math(hp* s, const char* name)
+{
+	if (s->math && !s->skip && (is_tag(name, BLOCK_TAGS) || is_heading(name))) math_close(s, "math");
+	return s->math;
+}
+
 static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bool self_closing)
 {
+	if (in_math(s, name)) {
+		math_open(s, name, attrs, alen, self_closing);
+		if (self_closing) math_close(s, name);
+		return;
+	}
 	if (is_tag(name, SKIP_TAGS)) {
 		if (!self_closing) s->skip++;
 		return;
 	}
 	if (s->skip) return;
+	if (!strcasecmp(name, "math")) {
+		if (!self_closing) math_begin(s, attrs, alen);
+		return;
+	}
 	bool is_void = is_tag(name, VOID_TAGS);
 
 	if (is_heading(name)) {
@@ -397,7 +795,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 		s->space_pending = false;
 	} else if (!strcasecmp(name, "hr")) {
 		flush(s);
-		doc_add(s->d, B_HR, 0, "", 0);
+		doc_add(s->d, B_HR, 0, "", 0)->cell = s->cell;
 	} else if (!strcasecmp(name, "pre")) {
 		flush(s);
 		s->pre++;
@@ -414,7 +812,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 	} else if (!strcasecmp(name, "li")) {
 		flush(s);
 		s->in_li = true;
-	} else if (!strcasecmp(name, "figcaption")) {
+	} else if (is_any(name, "figcaption", "caption", NULL)) {
 		flush(s);
 		s->in_caption = true;
 	} else if (!strcasecmp(name, "img")) {
@@ -428,6 +826,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 			flush(s);
 			block* b = doc_add(s->d, B_IMG, 0, alt.s ? alt.s : "", alt.len);
 			b->src   = strdup(src.s);
+			b->cell  = s->cell;
 		} else if (alt.len) {
 			flush(s);
 			synth(s, "[Image: ");
@@ -441,7 +840,14 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 		sb_free(&src);
 		sb_free(&alt);
 	} else if (is_any(name, "td", "th", NULL)) {
+		cell_open(s, !strcasecmp(name, "th"), attrs, alen);
+	} else if (!strcasecmp(name, "table")) {
+		table_open(s);
+	} else if (!strcasecmp(name, "tr")) {
 		flush(s);
+		if (cur_table(s)) cur_table(s)->row++, cur_table(s)->col = 0;
+	} else if (is_any(name, "sup", "sub", NULL)) {
+		s->sup_at = s->cur.len + (s->space_pending && s->cur.len);
 	} else if (is_any(name, "b", "strong", NULL)) {
 		s->bold++;
 	} else if (is_any(name, "i", "em", "cite")) {
@@ -464,6 +870,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 
 static void close_tag(hp* s, const char* name)
 {
+	if (in_math(s, name)) { math_close(s, name); return; }
 	if (is_tag(name, SKIP_TAGS)) {
 		if (s->skip) s->skip--;
 		return;
@@ -486,9 +893,19 @@ static void close_tag(hp* s, const char* name)
 		flush(s);
 		s->in_li     = false;
 		s->marker[0] = '\0';
-	} else if (!strcasecmp(name, "figcaption")) {
+	} else if (is_any(name, "figcaption", "caption", NULL)) {
 		flush(s);
 		s->in_caption = false;
+	} else if (is_any(name, "td", "th", NULL)) {
+		flush(s);
+		memset(&s->cell, 0, sizeof(s->cell));
+	} else if (!strcasecmp(name, "table")) {
+		flush(s);
+		memset(&s->cell, 0, sizeof(s->cell));
+		if (s->tables) s->tables--;
+	} else if (is_any(name, "sup", "sub", NULL)) { /* 10² isn't 102; words stay as they are */
+		if (s->sup_at && s->sup_at < s->cur.len && !s->pre) raise_text(s, s->sup_at, !strcasecmp(name, "sup"));
+		s->sup_at = 0;
 	} else if (is_any(name, "b", "strong", NULL)) {
 		if (s->bold) s->bold--;
 	} else if (is_any(name, "i", "em", "cite")) {
@@ -497,7 +914,7 @@ static void close_tag(hp* s, const char* name)
 		if (s->mono) s->mono--;
 	} else if (!strcasecmp(name, "a")) {
 		if (s->link) s->link--;
-	} else if (is_tag(name, BLOCK_TAGS) || is_any(name, "td", "th", NULL)) {
+	} else if (is_tag(name, BLOCK_TAGS)) {
 		flush(s);
 	}
 	dom_close(s, name);

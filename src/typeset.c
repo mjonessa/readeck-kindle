@@ -13,11 +13,19 @@ typedef struct {
 	float   space_before; /* in body_px */
 	bool    centered;
 	bool    can_justify;
+	bool    right;        /* numbers in a table */
 } bstyle;
+
+/* Formulas and superscripts are drawn in the interface font: the reading font may lack them */
+static uint8_t tx_flags(uint8_t run, uint8_t style)
+{
+	uint8_t f = run | style;
+	return f & S_MATH ? (uint8_t) (f & ~(S_MATH | TX_BODY)) : f;
+}
 
 static bstyle style_for(const block* b)
 {
-	bstyle s = { 1.0f, 0, 0, 0.55f, false, true };
+	bstyle s = { 1.0f, 0, 0, 0.55f, false, true, false };
 	int    lv = b->level > 0 ? b->level : 1;
 	switch (b->type) {
 	case B_TITLE: s.scale = 1.55f; s.flags = TX_BOLD; s.space_before = 0; s.can_justify = false; break;
@@ -29,6 +37,7 @@ static bstyle style_for(const block* b)
 	case B_QUOTE: s.flags = TX_ITALIC; s.indent = 3 * lv; break;
 	case B_PRE: s.scale = 0.8f; s.flags = TX_MONO; s.indent = 1; s.can_justify = false; break;
 	case B_CAPTION: s.scale = 0.85f; s.flags = TX_ITALIC; s.centered = true; s.space_before = 0.3f; s.can_justify = false; break;
+	case B_MATH: s.centered = true; s.space_before = 0.7f; s.can_justify = false; break;
 	case B_IMG: s.space_before = 0.8f; break;
 	case B_HR: s.space_before = 0.8f; break;
 	default: break;
@@ -47,6 +56,8 @@ typedef struct {
 	int              y;          /* within the page, absolute screen y */
 	bool             page_fresh; /* nothing placed in this column yet */
 	uint32_t         line;
+	float            shrink;     /* text size within a table */
+	bool             in_cell;    /* measuring a table's row: no page breaks */
 } ctx;
 
 static box* push_box(ts_layout* L)
@@ -85,7 +96,7 @@ static void new_page(ctx* c, uint32_t block, uint32_t off)
 /* Make room for h px: next column or next page if needed */
 static void need(ctx* c, int h, uint32_t block, uint32_t off)
 {
-	if (c->y + h <= c->p->y + c->p->h || c->page_fresh) return;
+	if (c->in_cell || c->y + h <= c->p->y + c->p->h || c->page_fresh) return;
 	if (c->col + 1 < c->p->cols) {
 		c->col++;
 		c->colx       = c->p->x + c->col * (c->colw + c->p->gap);
@@ -180,6 +191,7 @@ static void emit_line(ctx* c, const block* b, size_t bi, const bstyle* st, int p
 	float extra   = justify ? (float) (line_w - total) / (float) gaps : 0;
 	int   x0      = c->colx + indent_px;
 	if (st->centered && total < line_w) x0 += (line_w - total) / 2;
+	if (st->right && total < line_w) x0 += line_w - total;
 	float  x  = (float) x0;
 	int    ty = (lh - px) / 2;
 	size_t b0 = c->L->nboxes;
@@ -192,7 +204,7 @@ static void emit_line(ctx* c, const block* b, size_t bi, const bstyle* st, int p
 		bx->w        = (int16_t) v[i].w;
 		bx->h        = (int16_t) lh;
 		bx->ty       = (int16_t) ty;
-		bx->flags    = (uint8_t) (v[i].flags | st->flags);
+		bx->flags    = tx_flags(v[i].flags, st->flags);
 		bx->px       = (uint8_t) (px > 255 ? 255 : px);
 		bx->block    = (uint32_t) bi;
 		bx->off      = v[i].off;
@@ -245,7 +257,7 @@ static void segment_block(const block* b, const bstyle* st, int px, segs* out)
 			while (e < j && block_flags_at(b, e) == f) e++;
 			while (e < j && (b->text[e] & 0xC0) == 0x80) e++;
 			seg s = { (uint32_t) k, (uint32_t) (e - k), f, 0, e == j, first && pending_sp };
-			s.w   = measure_slice(b, s.off, s.len, (uint8_t) (f | st->flags), px);
+			s.w   = measure_slice(b, s.off, s.len, tx_flags(f, st->flags), px);
 			seg_push(out, s);
 			first = false;
 			k     = e;
@@ -278,7 +290,7 @@ static void split_long(const block* b, const seg* s, uint8_t flags, int px, int 
 
 static void layout_text_block(ctx* c, const block* b, size_t bi, const bstyle* st)
 {
-	int px        = (int) ((float) c->p->body_px * st->scale + 0.5f);
+	int px        = (int) ((float) c->p->body_px * st->scale * c->shrink + 0.5f);
 	int lh        = (int) ((float) px * c->p->spacing + 0.5f);
 	int indent_px = st->indent * c->p->body_px / 2;
 	if (indent_px > c->colw / 3) indent_px = c->colw / 3;
@@ -289,7 +301,7 @@ static void layout_text_block(ctx* c, const block* b, size_t bi, const bstyle* s
 	segment_block(b, st, px, &all);
 	/* chop anything wider than a line */
 	for (size_t i = 0; i < all.n; i++) {
-		if (all.v[i].w > line_w) split_long(b, &all.v[i], (uint8_t) (all.v[i].flags | st->flags), px, line_w, &fixed);
+		if (all.v[i].w > line_w) split_long(b, &all.v[i], tx_flags(all.v[i].flags, st->flags), px, line_w, &fixed);
 		else seg_push(&fixed, all.v[i]);
 	}
 
@@ -371,35 +383,225 @@ static void layout_image(ctx* c, const block* b, size_t bi)
 	c->page_fresh = false;
 }
 
+static void push_rule(ctx* c, int x, int y, int w, int h, uint32_t bi)
+{
+	box* bx   = push_box(c->L);
+	bx->kind  = BX_HR;
+	bx->x     = (int16_t) x;
+	bx->y     = (int16_t) y;
+	bx->w     = (int16_t) w;
+	bx->h     = (int16_t) h;
+	bx->block = bi;
+	bx->line  = c->line++;
+}
+
+static void layout_block(ctx* c, const block* b, size_t bi, const bstyle* st)
+{
+	if (!c->page_fresh) c->y += (int) ((float) c->p->body_px * st->space_before * c->shrink);
+	if (b->type == B_HR) {
+		need(c, c->p->body_px, (uint32_t) bi, 0);
+		push_rule(c, c->colx + c->colw / 3, c->y + c->p->body_px / 2, c->colw / 3, 2, (uint32_t) bi);
+		c->y += c->p->body_px;
+		c->page_fresh = false;
+	} else if (b->type == B_IMG) layout_image(c, b, bi);
+	else layout_text_block(c, b, bi, st);
+}
+
+/* ---------------------------------------------------------------- tables */
+
+static bstyle cell_style(const block* b, bool right)
+{
+	bstyle s      = style_for(b);
+	s.can_justify = false;
+	s.right       = right && b->type == B_PARA;
+	if (b->cell.head) s.flags |= TX_BOLD;
+	return s;
+}
+
+/* How narrow a block can get (its longest word) and how wide it would like to be */
+static void block_widths(const ctx* c, const block* b, int* mn, int* mx)
+{
+	*mn = *mx = 0;
+	if (b->type == B_HR) return;
+	if (b->type == B_IMG) { *mn = c->p->body_px * 2; *mx = c->colw / 3; return; }
+	bstyle st   = cell_style(b, false);
+	int    px   = (int) ((float) c->p->body_px * st.scale * c->shrink + 0.5f), sp = gfx_space_width(st.flags, px);
+	int    line = 0, word = 0, indent = st.indent * c->p->body_px / 2;
+	segs   v    = { 0 };
+	segment_block(b, &st, px, &v);
+	for (size_t i = 0; i < v.n; i++) {
+		if (!v.v[i].len) { line = word = 0; continue; }
+		word = v.v[i].space_before ? v.v[i].w : word + v.v[i].w;
+		line += v.v[i].w + (line && v.v[i].space_before ? sp : 0);
+		if (word > *mn) *mn = word;
+		if (line > *mx) *mx = line;
+	}
+	free(v.v);
+	if (*mn > c->colw / 3) *mn = c->colw / 3; /* an address or the like: broken anywhere */
+	*mn += indent;
+	*mx += indent + 2; /* the widths are rounded */
+}
+
+static bool is_number(const block* b)
+{
+	bool digit = false;
+	if (b->type != B_PARA || !b->len || b->len > 24) return false;
+	for (size_t i = 0; i < b->len; i++) {
+		if (b->text[i] >= '0' && b->text[i] <= '9') digit = true;
+		else if (!strchr("+-.,%$ ()/:", b->text[i]) && !((unsigned char) b->text[i] & 0x80)) return false;
+	}
+	return digit;
+}
+
+/* Lay out blocks [a, z), one table, in columns. False (and nothing done) when they don't fit: then
+ * its cells are set one below the other. */
+static bool layout_table(ctx* c, size_t a, size_t z)
+{
+	const doc* d    = c->d;
+	int        rows = 0, cols = 0;
+	for (size_t i = a; i < z; i++) {
+		const cell_info* e = &d->v[i].cell;
+		if (e->row + 1 > rows) rows = e->row + 1;
+		if (e->col + e->span > cols) cols = e->col + e->span;
+	}
+	if (rows < 2 || cols < 2 || cols > TABLE_COLS) return false;
+
+	int  mn[TABLE_COLS], mx[TABLE_COLS], w[TABLE_COLS], x[TABLE_COLS + 1];
+	int  gap = c->p->body_px * 2 / 3, avail = c->colw - gap * (cols - 1), smn = 0, smx = 0;
+	bool num[TABLE_COLS], any[TABLE_COLS] = { false }, fits = false;
+	for (int k = 0; k < cols; k++) num[k] = true;
+	for (size_t i = a; i < z; i++) {
+		const block* b = &d->v[i];
+		if (b->cell.head || b->cell.span > 1) continue;
+		any[b->cell.col] = true;
+		if (!is_number(b)) num[b->cell.col] = false;
+	}
+	static const float SIZES[] = { 0.85f, 0.72f };
+	for (int t = 0; t < 2 && !fits; t++) {
+		c->shrink = SIZES[t];
+		memset(mn, 0, sizeof(mn));
+		memset(mx, 0, sizeof(mx));
+		for (int wide = 0; wide < 2; wide++) /* cells over several columns last: they widen those if need be */
+			for (size_t i = a; i < z; i++) {
+				const cell_info* e = &d->v[i].cell;
+				if ((e->span > 1) != wide) continue;
+				int lo, hi, hlo = gap * (e->span - 1), hhi = hlo;
+				block_widths(c, &d->v[i], &lo, &hi);
+				for (int k = 0; k < e->span; k++) { hlo += mn[e->col + k]; hhi += mx[e->col + k]; }
+				for (int k = 0; k < e->span; k++) {
+					if (lo > hlo) mn[e->col + k] += (lo - hlo + e->span - 1) / e->span;
+					if (hi > hhi) mx[e->col + k] += (hi - hhi + e->span - 1) / e->span;
+				}
+			}
+		smn = smx = 0;
+		for (int k = 0; k < cols; k++) {
+			if (mx[k] < mn[k]) mx[k] = mn[k];
+			smn += mn[k];
+			smx += mx[k];
+		}
+		fits = smn <= avail;
+	}
+	if (!fits) { c->shrink = 1; return false; }
+	x[0] = 0;
+	for (int k = 0; k < cols; k++) {
+		w[k]     = smx <= avail ? mx[k] : mn[k] + (int) ((long) (mx[k] - mn[k]) * (avail - smn) / (smx - smn));
+		x[k + 1] = x[k] + w[k] + gap;
+	}
+	int width = x[cols] - gap;
+
+	/* every row by itself, from y = 0 */
+	ctx       was   = *c;
+	size_t    first = c->L->nboxes;
+	int       pad   = c->p->body_px / 5;
+	struct {
+		size_t   box, end, block;
+		int      h;
+		uint32_t line, lines;
+	}* r = calloc((size_t) rows, sizeof(*r));
+	if (!r) abort();
+	c->in_cell = true;
+	bool ok    = true;
+	for (size_t i = a; i < z && ok; i++) {
+		const block*     b = &d->v[i];
+		const cell_info* e = &b->cell;
+		bool             row = i == a || d->v[i - 1].cell.row != e->row;
+		if (row || d->v[i - 1].cell.col != e->col) {
+			c->colx       = was.colx + x[e->col];
+			c->colw       = x[e->col + e->span] - gap - x[e->col];
+			c->y          = 0;
+			c->page_fresh = true;
+		}
+		if (row) { r[e->row].box = c->L->nboxes; r[e->row].line = c->line; r[e->row].block = i; }
+		bstyle st = cell_style(b, e->span == 1 && any[e->col] && num[e->col]);
+		layout_block(c, b, i, &st);
+		r[e->row].end   = c->L->nboxes;
+		r[e->row].lines = c->line - r[e->row].line;
+		if (c->y > r[e->row].h) r[e->row].h = c->y;
+		ok = c->y + 2 * pad < c->p->h * 9 / 10; /* a row has to fit on a page */
+	}
+	uint32_t line = c->line;
+	*c            = was;
+	c->shrink     = 1;
+	size_t n      = c->L->nboxes - first;
+	box*   b      = malloc((n ? n : 1) * sizeof(box));
+	if (!b) abort();
+	memcpy(b, c->L->boxes + first, n * sizeof(box));
+	c->L->nboxes = first;
+	if (ok) {
+		c->line   = line;
+		bool head = d->v[a].cell.head && r[0].h < c->p->h / 4;
+		for (int k = 0; k < rows; k++) {
+			if (r[k].end == r[k].box) continue;
+			size_t page = c->L->npages;
+			int    col  = c->col;
+			need(c, r[k].h + 2 * pad + (k == 0 && rows > 1 ? r[1].h + 2 * pad : 0), (uint32_t) r[k].block, 0);
+			bool again = head && k > 0 && (page != c->L->npages || col != c->col);
+			for (int h = again ? 0 : k; h <= k; h = h == k ? k + 1 : k) { /* the header again, then the row */
+				for (size_t i = r[h].box; i < r[h].end; i++) {
+					box* bx = push_box(c->L);
+					*bx     = b[i - first];
+					bx->x   = (int16_t) (bx->x + c->colx - was.colx);
+					bx->y   = (int16_t) (bx->y + c->y + pad);
+					bx->line = bx->line - r[h].line + c->line;
+				}
+				c->line += r[h].lines;
+				c->y += r[h].h + 2 * pad;
+				bool strong = h == 0 && head;
+				push_rule(c, c->colx, c->y, width, strong ? 2 : 1, (uint32_t) r[h].block);
+				c->y += strong ? 2 : 1;
+				c->page_fresh = false;
+			}
+		}
+	}
+	free(b);
+	free(r);
+	return ok;
+}
+
 int ts_layout_doc(const doc* d, const ts_params* p, ts_layout* L)
 {
 	memset(L, 0, sizeof(*L));
 	L->p = *p;
-	ctx c = { .d = d, .p = &L->p, .L = L };
+	ctx c = { .d = d, .p = &L->p, .L = L, .shrink = 1 };
 	c.colw = (p->w - (p->cols - 1) * p->gap) / (p->cols > 0 ? p->cols : 1);
 	new_page(&c, 0, 0);
+	uint32_t table = 0;
 	for (size_t bi = 0; bi < d->n; bi++) {
 		const block* b  = &d->v[bi];
 		bstyle       st = style_for(b);
-		if (!c.page_fresh) {
-			int gap = (int) ((float) p->body_px * st.space_before);
-			c.y += gap;
+		if (b->cell.table && b->cell.table != table) {
+			size_t z = bi;
+			table    = b->cell.table;
+			while (z < d->n && d->v[z].cell.table == table) z++;
+			int y = c.y;
+			if (!c.page_fresh) c.y += p->body_px * 7 / 10;
+			if (layout_table(&c, bi, z)) { bi = z - 1; continue; }
+			c.y = y;
+		} else if (b->cell.table && b->cell.row != d->v[bi - 1].cell.row && !c.page_fresh) {
+			c.y += p->body_px / 2; /* cells one below the other: at least show where a row ends */
+			if (c.y < p->y + p->h) push_rule(&c, c.colx, c.y, c.colw / 6, 1, (uint32_t) bi);
 		}
-		if (b->type == B_HR) {
-			need(&c, p->body_px, (uint32_t) bi, 0);
-			box* bx  = push_box(L);
-			bx->kind = BX_HR;
-			bx->x    = (int16_t) (c.colx + c.colw / 3);
-			bx->y    = (int16_t) (c.y + p->body_px / 2);
-			bx->w    = (int16_t) (c.colw / 3);
-			bx->h    = 2;
-			bx->block = (uint32_t) bi;
-			c.y += p->body_px;
-			c.page_fresh = false;
-			continue;
-		}
-		if (b->type == B_IMG) { layout_image(&c, b, bi); continue; }
-		layout_text_block(&c, b, bi, &st);
+		layout_block(&c, b, bi, &st);
 	}
 	/* drop a trailing empty page */
 	if (L->npages > 1 && L->page_start[L->npages - 1] == L->nboxes) L->npages--;

@@ -53,6 +53,8 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - "Archive & read next".
   - It can be switched off, in which case the default action happens straight away.
 - **Clock and battery** in the reader footer and the library header.
+- **Tables** are laid out in columns, with the header repeated on the next page. One that's too wide for the page is shown cell by cell.
+- **Formulas** (MathML, which Readeck 0.21.4 and newer keep) read as a line of text: `x = (−b ± √(b² − 4ac))/(2a)`.
 - **Sleep screen** showing the current article and your progress. The app redraws on wake, and taps keep the Kindle's idle timer from sending it to sleep mid-article.
 
 ### Library and Browse

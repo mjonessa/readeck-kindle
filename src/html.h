@@ -3,6 +3,7 @@
 #ifndef RK_HTML_H
 #define RK_HTML_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -17,17 +18,26 @@ typedef enum {
 	B_QUOTE,
 	B_PRE,
 	B_CAPTION,
+	B_MATH,      /* a formula on its own line */
 	B_HR,
 	B_IMG,
 	B__COUNT
 } block_type;
 
-enum { S_BOLD = 1, S_ITALIC = 2, S_MONO = 4, S_LINK = 8 };
+/* S_MATH: symbols, superscripts: drawn in the interface font, which has them all */
+enum { S_BOLD = 1, S_ITALIC = 2, S_MONO = 4, S_LINK = 8, S_MATH = 32 };
 
 typedef struct {
 	uint32_t start, end; /* byte range in block text */
 	uint8_t  flags;
 } run;
+
+typedef struct {
+	uint32_t table;     /* which table, from 1; 0 = not in one */
+	int16_t  row, col;  /* from 0 */
+	int16_t  span;      /* columns it covers */
+	bool     head;      /* <th> */
+} cell_info;
 
 typedef struct {
 	block_type type;
@@ -39,6 +49,7 @@ typedef struct {
 	char*      path;    /* element selector, e.g. "section/p[3]" ("" for synthetic blocks) */
 	uint32_t*  raw;     /* raw[i] = DOM text offset (UTF-16 units) of byte i within path's element; len+1 entries */
 	char*      src;     /* B_IMG: image URL */
+	cell_info  cell;    /* a table cell's blocks follow each other, cell by cell */
 } block;
 
 typedef struct {
@@ -51,6 +62,8 @@ int     html_to_doc(const char* html, doc* out);
 block*  doc_add(doc* d, block_type t, int level, const char* text, size_t len);
 void    doc_free(doc* d);
 uint8_t block_flags_at(const block* b, size_t off);
+
+#define TABLE_COLS 32 /* wider tables are read cell by cell */
 
 /* Calls cb for every <img src> in the HTML (used to download images) */
 void html_each_image(const char* html, void (*cb)(void* u, const char* src), void* u);

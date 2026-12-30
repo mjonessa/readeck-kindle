@@ -54,6 +54,9 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 - Words are measured with `compute_only` and cached.
 - Greedy line breaking, justification, line spacing, 1–2 columns, keep-with-next for headings.
 - Every word's box is stored for hit-testing.
+- **Tables** (`layout_table`): the parser marks each block with its table, row, column and span (`cell_info`). Column widths lie between the longest word and the longest line. Every row is laid out by itself first, then placed whole, so a row never breaks over a page. A table that doesn't fit, has a row taller than a page, or has only one row or column is set cell by cell. A table holding another table is taken for page layout: only the inner one counts.
+- **Formulas**: MathML becomes text while it's parsed (`math_*` in `html.c`). Superscripts and subscripts use the Unicode characters where all of it has them, else `^(…)` and `_(…)`. That goes for `<sup>` and `<sub>` too, except that words (1st) stay as they are. These runs are `S_MATH` and drawn in the interface font (DejaVu), because a reading font may lack the characters. Text we add takes the DOM offset of what it stands next to.
+- **No WebP**: Readeck converts WebP to JPEG or PNG when it saves a page (`internal/bookmarks/archive.go`), so an article never has any.
 - Text is drawn a run per line, or word by word when justified.
 
 ## Highlights
