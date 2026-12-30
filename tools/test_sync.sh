@@ -611,4 +611,37 @@ PATH="$FAKE:$PATH" RK_RUN_DIR="$BG/run" sh "$BG/readeck/bin/scheduler.sh"
 [ "$(tail -1 "$LIPC")" = "preventScreenSaver 0" ] || fail "left awake: $(tail -3 "$LIPC")"
 [ "$(grep -c "wirelessEnable 0" "$LIPC")" = 3 ] || fail "Wi-Fi left on"
 
+echo "36. articles come in batches, with their images; what a batch lacks is asked for by itself"
+stat_of() { curl -s "localhost:$PORT/_stats" | python3 -c "import json,sys; print(json.load(sys.stdin)['$1'])"; }
+asked() { curl -s "localhost:$PORT/_log" | python3 -c 'import json,sys; l=json.load(sys.stdin)[int(sys.argv[1]):]; print(sum(sys.argv[2] in x for x in l))' "$LOG0" "$1"; }
+mark() { LOG0=$(curl -s "localhost:$PORT/_log" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'); B0=$(stat_of batch_calls); IMG0=$(images $PORT | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'); }
+newimg() { images $PORT | python3 -c 'import json,sys; print(len(json.load(sys.stdin)) - int(sys.argv[1]))' "$IMG0"; }
+whole() { for f in "$N"/data/articles/*; do tail -c 10 "$f" | grep -q "</section>" || fail "$1: $f isn't whole"; done; }
+R36="rule = newest
+rule_count = 25"
+curl -s "localhost:$PORT/img/pic1.png" >"$T/pic1.png"
+post _annotate '{"bm104":{"id":"r36","start_selector":"section/p[1]","start_offset":0,"end_selector":"section/p[1]","end_offset":5,"color":"yellow","text":"First"}}'
+mark; fresh "$R36"
+runn | grep -q "rc=0 .*downloaded=25" || fail "batched sync"
+[ $(($(stat_of batch_calls) - B0)) = 3 ] || fail "not in 3 batches"
+[ "$(asked /article)" = 0 ] || fail "articles asked for one by one too"
+[ "$(asked bm104/annotations)" = 1 ] && [ "$(asked bm110/annotations)" = 0 ] || fail "highlights asked for where there are none, or not where there are"
+grep -q r36 "$N/data/hl/bm104.json" || fail "the highlight didn't come"
+[ "$(newimg)" = 0 ] || fail "images asked for one by one"
+cmp "$T/pic1.png" "$N"/data/img/bm110/*.png || fail "the image isn't what the server sent"
+[ "$(nimg bm110)" = 1 ] || fail "images the text doesn't show were kept"
+whole "batches"
+for how in '"cut"' '"short"' 500; do
+	post _fail "{\"batch\":$how}"; mark; fresh "$R36"
+	runn | grep -q "rc=0 .*downloaded=25" || fail "batch $how: not everything came"
+	[ $(($(stat_of batch_calls) - B0)) -le 3 ] || fail "batch $how: kept asking"
+	[ "$(asked /article)" -gt 5 ] || fail "batch $how: nothing asked for by itself"
+	[ "$(ls "$N/data/articles" | wc -l | tr -d ' ')" = 25 ] || fail "batch $how: files: $(ls "$N/data/articles")"
+	whole "batch $how"
+done
+post _fail '{"batch":0}'; mark; fresh "$R36
+download_images = false"
+runn | grep -q "rc=0 .*downloaded=25" || fail "batched sync without images"
+[ "$(nimg bm110)" = 0 ] || fail "images came though they're off"
+
 echo "all sync tests passed"

@@ -14,10 +14,13 @@
 #include "json.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -27,6 +30,8 @@
 #define IMAGE_TRIES 10      /* syncs that go back for an article's missing images... */
 #define IMAGE_TRIES_GONE 3  /* ...when the server says they don't exist (404 and the like) */
 #define DROPS_IN_A_ROW 3    /* requests that die before we check that the server is still there */
+#define BATCH 10            /* articles asked for in one go */
+#define BATCH_FAILS 2       /* batches that go wrong before a sync asks for one article at a time */
 #define DROPS_MAX 10        /* and in one sync, before leaving the rest for the next */
 
 typedef struct {
@@ -36,6 +41,7 @@ typedef struct {
 	void*            user;
 	sync_result*     res;
 	rk_store*        st;
+	int              batch_fails;
 	int              drops, drops_row; /* downloads whose connection died, though the server is up */
 } ctx;
 
@@ -715,16 +721,9 @@ static int fetch_images(ctx* c, rk_item* it, bool refresh)
 	return rc;
 }
 
-/* Returns -1 when the server can't be reached. Until it works, the item stays marked stale. */
-static int merge_remote_highlights(ctx* c, rk_item* it)
+/* The article's highlights as the server has them (arr, NULL for none), plus what's unsent here */
+static void merge_highlights(ctx* c, rk_item* it, const jval* arr)
 {
-	jval* arr = api_annotations(&c->api, it->id);
-	if (!arr) {
-		int code = c->api.last.status;
-		slog(c, "highlights of %s: HTTP %d", it->id, code);
-		it->hl_stale = !(code == 404 || code == 405); /* gone, or no such thing here: don't keep asking */
-		return !code && http_unreachable(&c->api.last) ? -1 : 0;
-	}
 	it->hl_stale = false;
 	rk_highlights local, out = { 0 };
 	int           lock = hl_lock(c->st); /* after the network call: the reader may be waiting to save */
@@ -738,7 +737,7 @@ static int merge_remote_highlights(ctx* c, rk_item* it)
 			h->text = h->note = NULL;
 		}
 	}
-	for (jval* a = arr->child; a; a = a->next) {
+	for (const jval* a = arr ? arr->child : NULL; a; a = a->next) {
 		const char* id   = json_str(a, "id", "");
 		bool        skip = false;
 		for (size_t i = 0; i < out.n; i++)
@@ -761,12 +760,43 @@ static int merge_remote_highlights(ctx* c, rk_item* it)
 		const char* note = json_str(a, "note", "");
 		h->note = *note ? strdup(note) : NULL;
 	}
-	json_free(arr);
 	hl_save(c->st, it->id, &out);
 	hl_unlock(lock);
 	hl_free(&local);
 	hl_free(&out);
+}
+
+/* Returns -1 when the server can't be reached. Until it works, the item stays marked stale. */
+static int merge_remote_highlights(ctx* c, rk_item* it)
+{
+	jval* arr = api_annotations(&c->api, it->id);
+	if (!arr) {
+		int code = c->api.last.status;
+		slog(c, "highlights of %s: HTTP %d", it->id, code);
+		it->hl_stale = !(code == 404 || code == 405); /* gone, or no such thing here: don't keep asking */
+		return !code && http_unreachable(&c->api.last) ? -1 : 0;
+	}
+	merge_highlights(c, it, arr);
+	json_free(arr);
 	return 0;
+}
+/* The text is on the Kindle: now its images and highlights (ask: the server may have some).
+ * Returns -1 when the server can't be reached. */
+static int got_article(ctx* c, rk_item* it, bool refresh, bool ask)
+{
+	it->dl_failed        = false;
+	it->downloaded       = true;
+	it->downloaded_words = it->word_count;
+	int rc = 0;
+	if (refresh || !c->cfg->download_images) it->image_tries = 0;
+	it->images_done = false;
+	it->hl_stale    = true;
+	if (c->cfg->download_images) rc = fetch_images(c, it, refresh);
+	if (!rc && ask) rc = merge_remote_highlights(c, it);
+	else if (!rc) merge_highlights(c, it, NULL);
+	store_measure(c->st, it);
+	c->res->downloaded++;
+	return rc;
 }
 
 /* 0 downloaded, 1 this article wouldn't come (retried next time), -1 the server can't be reached.
@@ -796,21 +826,192 @@ static int fetch_item(ctx* c, rk_item* it, bool refresh)
 		}
 		return 1;
 	}
-	c->drops_row         = 0;
-	it->dl_failed        = false;
-	it->downloaded       = true;
-	it->downloaded_words = it->word_count;
-	int rc = 0;
-	if (refresh || !c->cfg->download_images) it->image_tries = 0;
-	it->images_done = false;
-	it->hl_stale    = true;
-	if (c->cfg->download_images) rc = fetch_images(c, it, refresh);
-	if (!rc) rc = merge_remote_highlights(c, it);
-	store_measure(c->st, it);
-	c->res->downloaded++;
-	return rc;
+	c->drops_row = 0;
+	return got_article(c, it, refresh, true);
 }
 
+/* ---- several articles in one request ---- */
+
+typedef struct {
+	const char* id;       /* not terminated: these point into the answer */
+	const char* type;
+	const char* location;
+	size_t      nid, ntype, nlocation;
+	const char* body;
+	size_t      len;
+	long        want; /* Content-Length, -1 if it doesn't say */
+} part;
+
+static void part_header(part* p, const char* l, size_t n)
+{
+	const char* v = memchr(l, ':', n);
+	if (!v) return;
+	size_t k = (size_t) (v++ - l);
+	while (v < l + n && (*v == ' ' || *v == '\t')) v++;
+	size_t m = (size_t) (l + n - v);
+#define IS(name) (k == sizeof(name) - 1 && !strncasecmp(l, name, k))
+	if (IS("Bookmark-Id")) p->id = v, p->nid = m;
+	else if (IS("Type")) p->type = v, p->ntype = m;
+	else if (IS("Location")) p->location = v, p->nlocation = m;
+	else if (IS("Content-Length")) {
+		p->want = 0;
+		for (size_t i = 0; i < m && v[i] >= '0' && v[i] <= '9' && p->want < 1L << 30; i++) p->want = p->want * 10 + (v[i] - '0');
+	}
+#undef IS
+}
+
+/* Calls cb for every complete part of a multipart body. The first line is the boundary. */
+static void each_part(const char* s, size_t n, void (*cb)(void* u, const part* p), void* u)
+{
+	const char* end = s + n;
+	const char* nl  = memmem(s, n, "\r\n", 2);
+	char        sep[200];
+	size_t      sn = nl ? (size_t) (nl - s) : 0;
+	if (sn < 3 || sn + 2 >= sizeof(sep) || memcmp(s, "--", 2)) return;
+	memcpy(sep, "\r\n", 2);
+	memcpy(sep + 2, s, sn);
+	sn += 2;
+	const char* at = nl + 2;
+	for (;;) {
+		part p = { .want = -1 };
+		for (;;) { /* headers, up to an empty line */
+			const char* e = memmem(at, (size_t) (end - at), "\r\n", 2);
+			if (!e) return;
+			size_t l = (size_t) (e - at);
+			if (l) part_header(&p, at, l);
+			at = e + 2;
+			if (!l) break;
+		}
+		p.body        = at;
+		const char* e = memmem(at, (size_t) (end - at), sep, sn);
+		if (!e) return; /* cut off: this part can't be trusted */
+		p.len = (size_t) (e - at);
+		if (p.want < 0 || (size_t) p.want == p.len) cb(u, &p);
+		at = e + sn;
+		if (end - at < 2 || memcmp(at, "\r\n", 2)) return; /* "--": that was the last one */
+		at += 2;
+	}
+}
+
+static bool part_is(const char* v, size_t n, const char* want) { return n == strlen(want) && !memcmp(v, want, n); }
+
+typedef struct {
+	char dir[1200];
+	int  n;
+	char names[MAX_IMAGES][64];
+	bool got, highlights;
+} batch_item;
+
+typedef struct {
+	ctx*       c;
+	rk_item**  v;
+	int        n, images;
+	batch_item b[BATCH];
+} batch;
+
+static void batch_image(void* u, const char* src)
+{
+	batch_item* b = u;
+	if (b->n < MAX_IMAGES) html_image_name(src, b->names[b->n++], sizeof(b->names[0]));
+}
+
+static bool save_part(const char* path, const part* p)
+{
+	char tmp[1400];
+	snprintf(tmp, sizeof(tmp), "%s.part", path);
+	FILE* f = fopen(tmp, "wb");
+	if (!f) return false;
+	bool ok = fwrite(p->body, 1, p->len, f) == p->len;
+	if (fclose(f)) ok = false;
+	if (ok && !rename(tmp, path)) return true;
+	unlink(tmp);
+	return false;
+}
+
+static void batch_part(void* u, const part* p)
+{
+	batch* j = u;
+	int    i = 0;
+	while (i < j->n && !part_is(p->id, p->nid, j->v[i]->id)) i++;
+	if (i == j->n || !p->len) return;
+	batch_item* b = &j->b[i];
+	char        path[1300];
+	if (part_is(p->type, p->ntype, "html")) { /* comes before its images */
+		store_article_path(j->c->st, j->v[i]->id, path, sizeof(path));
+		if (!save_part(path, p)) return;
+		b->got        = true;
+		b->highlights = memmem(p->body, p->len, "<rd-annotation", 14) != NULL;
+		if (!j->c->cfg->download_images) return;
+		char* html    = strndup(p->body, p->len);
+		if (!html) abort();
+		store_image_dir(j->c->st, j->v[i]->id, b->dir, sizeof(b->dir));
+		mkdir(b->dir, 0755);
+		html_each_image(html, batch_image, b);
+		free(html);
+	} else if (b->got && part_is(p->type, p->ntype, "resource")) {
+		char src[2048], name[64];
+		if (p->nlocation >= sizeof(src)) return;
+		snprintf(src, sizeof(src), "%.*s", (int) p->nlocation, p->location ? p->location : "");
+		html_image_name(src, name, sizeof(name));
+		for (int k = 0; k < b->n; k++)
+			if (!strcmp(b->names[k], name)) { /* the others: thumbnails, icons, images the text doesn't show */
+				snprintf(path, sizeof(path), "%s/%s", b->dir, name);
+				if (save_part(path, p)) j->images++;
+				return;
+			}
+	}
+}
+
+/* Ask for these articles together. The ones that come are marked downloaded; the caller asks for the
+ * rest one at a time. Returns -1 when the server can't be reached. */
+static int fetch_batch(ctx* c, rk_item** v, int n)
+{
+	const char* ids[BATCH];
+	for (int i = 0; i < n; i++) ids[i] = v[i]->id;
+	char path[1200];
+	snprintf(path, sizeof(path), "%s/articles/batch", c->st->dir); /* not in /tmp, which is memory */
+	int code = api_batch(&c->api, ids, n, c->cfg->download_images, path);
+	if (code != 200) {
+		if (!code && http_unreachable(&c->api.last)) return -1;
+		if (code) slog(c, "batch of %d articles: HTTP %d", n, code);
+		else slog(c, "batch of %d articles: %s", n, http_error_text(&c->api.last));
+		c->batch_fails = code ? BATCH_FAILS : c->batch_fails + 1; /* no such thing here, or a bad moment? */
+		return 0;
+	}
+	int         fd = open(path, O_RDONLY | O_CLOEXEC), rc = 0, got = 0, images = 0;
+	struct stat sb;
+	char*       s = MAP_FAILED;
+	if (fd >= 0 && !fstat(fd, &sb) && sb.st_size > 0) s = mmap(NULL, (size_t) sb.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+	if (fd >= 0) close(fd);
+	if (s != MAP_FAILED) {
+		batch* j = calloc(1, sizeof(*j));
+		if (!j) abort();
+		j->c = c;
+		j->v = v;
+		j->n = n;
+		each_part(s, (size_t) sb.st_size, batch_part, j);
+		munmap(s, (size_t) sb.st_size);
+		for (int i = 0; i < n; i++) {
+			if (!j->b[i].got) continue;
+			got++;
+			/* what's missing is asked for here; highlights only if the text shows some */
+			if (!rc) rc = got_article(c, v[i], false, j->b[i].highlights);
+			else { /* the connection went: it's readable, the rest comes with the next sync */
+				v[i]->downloaded       = v[i]->hl_stale = true;
+				v[i]->dl_failed        = v[i]->images_done = false;
+				v[i]->downloaded_words = v[i]->word_count;
+				store_measure(c->st, v[i]);
+				c->res->downloaded++;
+			}
+		}
+		images = j->images;
+		free(j);
+	}
+	unlink(path);
+	slog(c, "batch: %d of %d articles, %d images", got, n, images);
+	if (!got) c->batch_fails++;
+	return rc;
+}
 static int fetch(ctx* c)
 {
 	rk_store* st    = c->st;
@@ -829,11 +1030,33 @@ static int fetch(ctx* c)
 	if (!tried) abort();
 	/* the ones that went wrong last time go last, so they can't hold up the rest */
 	for (int again = 0; again < 2; again++) {
+		size_t batched = 0; /* asked for together up to here */
 		for (size_t i = 0; i < st->count; i++) {
 			rk_item* it = &st->items[i];
 			if (!sync_keep(it) || !it->has_article || it->downloaded || it->excluded) continue;
 			if (!again && it->dl_failed) continue;
 			if (tried[i]) continue;
+			if (!again && i >= batched && c->batch_fails < BATCH_FAILS) {
+				rk_item* v[BATCH];
+				size_t   at[BATCH];
+				int      n = 0;
+				for (batched = i; batched < st->count && n < BATCH; batched++) {
+					rk_item* x = &st->items[batched];
+					if (sync_keep(x) && x->has_article && !x->downloaded && !x->excluded && !x->dl_failed) {
+						at[n]  = batched;
+						v[n++] = x;
+					}
+				}
+				if (n > 1) {
+					status(c, "Downloading articles", done, total);
+					int rc = fetch_batch(c, v, n);
+					for (int k = 0; k < n; k++)
+						if (v[k]->downloaded) { tried[at[k]] = true; done++; }
+					store_save(st);
+					if (rc < 0) { free(tried); return -1; }
+					if (it->downloaded) continue;
+				}
+			}
 			tried[i] = true;
 			if (c->drops >= DROPS_MAX) {
 				slog(c, "%d connections dropped, leaving the rest for the next sync", c->drops);

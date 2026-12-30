@@ -44,6 +44,9 @@ jval* api_collection(api_ctx* a, const char* id);
 char* api_collection_query(const jval* collection);
 int   api_patch(api_ctx* a, const char* id, const char* json_body); /* returns HTTP status, 0 offline */
 int   api_article(api_ctx* a, const char* id, const char* out_path);
+/* Several articles in one answer, with their images if wanted (POST /api/bookmarks/sync, Readeck
+ * 0.20+): multipart/mixed, written to out_path. Returns the HTTP status (404/405: not supported). */
+int   api_batch(api_ctx* a, const char* const* ids, int n, bool images, const char* out_path);
 /* Save a link to Readeck (POST /api/bookmarks). Returns the HTTP status (202 when accepted;
  * Readeck then extracts it in the background); id gets the new bookmark's id when the server says. */
 int   api_save_link(api_ctx* a, const char* url, char* id, size_t n);

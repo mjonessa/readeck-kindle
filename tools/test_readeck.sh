@@ -108,12 +108,14 @@ wait_loaded
 [ "$(field "$ID1" title)" = "Fixture article 1" ] || fail "Readeck didn't extract the fixture: $(field "$ID1" title)"
 "$CLI" "$K" search "Fixture" | grep -q "^$ID2" || fail "search didn't find the saved articles"
 
-echo "R2. first sync: metadata, articles and images come down"
-OUT=$(run)
+echo "R2. first sync: metadata, articles and images come down, in one batch"
+OUT=$("$CLI" "$K" sync 2>"$T/r2.log" || true)
 echo "$OUT" | grep -q "rc=0 pushed=0 added=3 removed=0 downloaded=3" || fail "first sync: $OUT"
 for id in "$ID1" "$ID2" "$ID3"; do [ -s "$K/data/articles/$id.html" ] || fail "article $id not downloaded"; done
 grep -q "Lorem ipsum" "$K/data/articles/$ID1.html" || fail "article text missing"
 ls "$K/data/img/$ID1/" 2>/dev/null | grep -q . || fail "images not downloaded"
+grep -q "batch: 3 of 3 articles, 3 images" "$T/r2.log" || fail "not a batch (POST /api/bookmarks/sync): $(cat "$T/r2.log")"
+api "$B/api/bookmarks/$ID1/article" | cmp - "$K/data/articles/$ID1.html" || fail "the batch's text isn't the article's"
 
 echo "R3. changes made on the Kindle go up: progress, favourite, labels, archive, highlight"
 "$CLI" "$K" progress "$ID1" 50 >/dev/null

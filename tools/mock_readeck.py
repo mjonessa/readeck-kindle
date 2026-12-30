@@ -10,12 +10,15 @@ GET    /api/bookmarks/<id>/article                (HTML with an image)
 GET    /img/<name>                                (PNG)
 GET/POST /api/bookmarks/<id>/annotations, PATCH/DELETE .../annotations/<aid>
 POST   /api/oauth/client, /api/oauth/device, /api/oauth/token  (device flow; /_approve approves)
+POST   /api/bookmarks/sync {id, with_html, with_resources, resource_prefix}   multipart/mixed (0.20+)
 POST   /api/bookmarks {url, labels}               202 + Bookmark-Id (saving a link)
 Test helpers: GET /_state, POST /_set {id: fields|null}, POST /_approve, GET /_log,
               POST /_delay {"article": seconds, "annotation": seconds} (slow article downloads, for
               interrupting a sync; slow highlight creation, for highlighting during one)
               POST /_fail {"annotation": 500, "image": 503} (answer these with an error; 0 = work again)
               also "sync", "list" (bookmark lists) and "annotations" (reading an article's highlights)
+              "batch" (POST /api/bookmarks/sync; "cut" drops the connection halfway, "short" ends the
+              answer halfway as if it were complete)
               GET /_images: every image request, as [path, Authorization header or ""]
               Bookmark fields starting with _ change how its article is served: _article_status (an
               error code), _article_drop (close the connection), _html (its text)
@@ -27,6 +30,7 @@ import base64
 import datetime
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -47,9 +51,9 @@ COLLECTIONS = {
     "col2": {"id": "col2", "name": "Starred", "is_marked": True},
 }
 NO_SYNC_ROUTE = os.environ.get("MOCK_NO_SYNC") == "1"
-STATS = {"list_calls": 0, "sync_calls": 0}
+STATS = {"list_calls": 0, "sync_calls": 0, "batch_calls": 0}
 DELAY = {"article": 0.0, "annotation": 0.0}
-FAIL = {"annotation": 0, "image": 0, "sync": 0, "list": 0, "annotations": 0}
+FAIL = {"annotation": 0, "image": 0, "sync": 0, "list": 0, "annotations": 0, "batch": 0}
 IMAGES = []
 USER = os.environ.get("MOCK_USER", "jonesy")
 IDS = os.environ.get("MOCK_IDS", "bm")
@@ -268,6 +272,55 @@ class H(BaseHTTPRequestHandler):
             return self._send(204, b"")
         self._send(404, {"status": 404})
 
+    def _batch(self, data):
+        """As Readeck's SyncExporter does it: streamed, one html part per article, then its resources.
+        An article that can't be served on its own (_article_status, _article_drop) isn't in here either."""
+        if NO_SYNC_ROUTE:
+            return self._send(405, {"status": 405})
+        STATS["batch_calls"] += 1
+        if isinstance(FAIL["batch"], int) and FAIL["batch"]:
+            return self._send(FAIL["batch"], {"status": FAIL["batch"]})
+        parts = []
+        for bid in data.get("id", []):
+            b = BOOKMARKS.get(bid)
+            if not b or b.get("_article_status") or b.get("_article_drop") or not b.get("has_article"):
+                continue
+            html = b.get("_html", ARTICLE)
+            if ANNOTATIONS.get(bid):  # without its id: the converter gives the tag no attributes here
+                html = html.replace("First", "<rd-annotation>First</rd-annotation>", 1)
+            parts.append((bid, "html", f"/api/bookmarks/{bid}/article", html.encode(), None))
+            if data.get("with_resources") and not FAIL["image"]:
+                parts.append((bid, "resource", f"/img/{bid}-thumbnail.png", PNG, "thumbnail"))
+                for src in re.findall(r'<img src="(/img/[^"]+)"', html):
+                    if "/redirect/" not in src:
+                        parts.append((bid, "resource", src, PNG, "embedded"))
+        assert data.get("resource_prefix") == ""  # else the addresses in the html would be others
+        sep = "0a1b2c3d4e5f"
+        self.send_response(200)
+        self.send_header("Content-Type", f'multipart/mixed; boundary="{sep}"')
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        def chunk(d):
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(d), d))
+            self.wfile.flush()
+        for i, (bid, kind, loc, body, group) in enumerate(parts):
+            h = f"--{sep}\r\nBookmark-Id: {bid}\r\nLocation: {loc}\r\nType: {kind}\r\n"
+            h += f"Group: {group}\r\nContent-Length: {len(body)}\r\n" if group else "Content-Type: text/html\r\n"
+            if kind == "html" and DELAY["article"]:
+                time.sleep(DELAY["article"])
+            if FAIL["batch"] in ("cut", "short") and i == len(parts) // 2:
+                chunk((("\r\n" if i else "") + h + "\r\n").encode() + body[:len(body) // 2])
+                if FAIL["batch"] == "short":
+                    break
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            chunk((("\r\n" if i else "") + h + "\r\n").encode() + body)
+        else:
+            chunk(f"\r\n--{sep}--\r\n".encode())
+        self.wfile.write(b"0\r\n\r\n")
+
     def do_POST(self):
         u = urlparse(self.path)
         data = self._body()
@@ -317,6 +370,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(201, {"access_token": "oauth-token-1", "token_type": "Bearer"})
         if not self._auth():
             return
+        if p == ["api", "bookmarks", "sync"]:
+            return self._batch(data)
         if p == ["api", "bookmarks"]:
             url = data.get("url", "")
             if not url.startswith(("http://", "https://")):

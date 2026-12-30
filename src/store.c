@@ -270,7 +270,7 @@ static void sweep_dir(const char* dir, bool recurse)
 		if (e->d_name[0] == '.') continue;
 		char p[1400];
 		snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
-		if (is_part(e->d_name)) unlink(p);
+		if (is_part(e->d_name) || !strcmp(e->d_name, "batch")) unlink(p);
 		else if (recurse) {
 			struct stat sb;
 			if (!stat(p, &sb) && S_ISDIR(sb.st_mode)) sweep_dir(p, false);

@@ -14,6 +14,8 @@ typedef struct {
 	const char* tmp_dir;   /* for request bodies */
 	const char* token;     /* Bearer token */
 	int         timeout_s;
+	int         stall_s;   /* give up when nothing arrives for this long (0 = only timeout_s counts) */
+	const char* accept;    /* Accept header, NULL for JSON or HTML */
 } http_ctx;
 
 typedef struct {

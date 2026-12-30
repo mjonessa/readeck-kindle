@@ -189,6 +189,27 @@ int api_article(api_ctx* a, const char* id, const char* out)
 	return call(a, "GET", p, NULL, out, NULL, NULL);
 }
 
+int api_batch(api_ctx* a, const char* const* ids, int n, bool images, const char* out)
+{
+	sbuf b;
+	sb_init(&b);
+	sb_puts(&b, "{\"id\":[");
+	for (int i = 0; i < n; i++) {
+		if (i) sb_putc(&b, ',');
+		sb_json_str(&b, ids[i]);
+	}
+	/* an empty prefix: image addresses stay as they are in GET .../article */
+	sb_printf(&b, "],\"with_html\":true,\"with_resources\":%s,\"resource_prefix\":\"\"}", images ? "true" : "false");
+	http_ctx was      = a->http;
+	a->http.timeout_s = 900;
+	a->http.stall_s   = 60;
+	a->http.accept    = "multipart/mixed, application/json, */*";
+	int st = call(a, "POST", "/api/bookmarks/sync", b.s, out, NULL, NULL);
+	a->http = was;
+	sb_free(&b);
+	return st;
+}
+
 int api_download(api_ctx* a, const char* url, const char* out)
 {
 	http_resp r;

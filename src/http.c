@@ -144,7 +144,9 @@ static int request_once(const http_ctx* ctx, const char* method, const char* url
 	cfg_line(&cfg, "output", dest_tmp);
 	cfg_line(&cfg, "write-out", "%{http_code} %{redirect_url}");
 	cfg_line(&cfg, "dump-header", hdr_path);
-	cfg_line(&cfg, "header", "Accept: application/json, text/html");
+	char acc[200];
+	snprintf(acc, sizeof(acc), "Accept: %s", ctx->accept ? ctx->accept : "application/json, text/html");
+	cfg_line(&cfg, "header", acc);
 	if (ctx->token && *ctx->token) {
 		char h[2048];
 		snprintf(h, sizeof(h), "Authorization: Bearer %s", ctx->token);
@@ -161,6 +163,11 @@ static int request_once(const http_ctx* ctx, const char* method, const char* url
 	snprintf(t, sizeof(t), "%d", ctx->timeout_s > 0 ? ctx->timeout_s : 60);
 	cfg_line(&cfg, "max-time", t);
 	cfg_line(&cfg, "connect-timeout", "15");
+	if (ctx->stall_s > 0) {
+		snprintf(t, sizeof(t), "%d", ctx->stall_s);
+		cfg_line(&cfg, "speed-time", t);
+		cfg_line(&cfg, "speed-limit", "1");
+	}
 
 	int in_pipe[2], out_pipe[2];
 	if (pipe(in_pipe)) { sb_free(&cfg); return -1; }
