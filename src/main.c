@@ -388,7 +388,7 @@ static void copy_local(rk_item* d, const rk_item* s, const snap_item* was)
 		/* the sync has sent the note as it was, and that's what Readeck has now; or it found another
 		 * there, which mustn't be lost: push_item puts the two together */
 		bool sent = was && !d->want_note && !strcmp(d->note, was->note);
-		item_set_str(&d->note_base, sent ? was->note : s->note_base);
+		item_set_str(&d->note_base, sent ? was->note : !was && !s->want_note ? s->note : s->note_base);
 		item_set_str(&d->note, s->note);
 		d->want_note = strcmp(d->note, d->note_base) != 0;
 	}
