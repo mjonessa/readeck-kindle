@@ -52,7 +52,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - back to the last page;
   - "Archive & read next".
   - It can be switched off, in which case the default action happens straight away.
-- **Clock and battery** in the reader footer and the library header.
+- **Clock and battery** in the reader footer and the library header. The footer also shows the page, how far you are and about how many minutes are left, at the 200 words a minute the library uses.
 - **Search** in the library looks through the articles on the Kindle: titles, text, sites, labels and your notes. It needs no Wi-Fi, and case and accents don't matter. Open a result, then Contents, to see every place it's in; **Find** there works in any article.
 - **Links** are underlined. Tap one to save that page to Readeck: it goes up with the next sync, so it works without Wi-Fi, and the article comes down pinned once Readeck has fetched it. If the linked article is on the Kindle already, you can open it instead.
 - **Tables** are laid out in columns, with the header repeated on the next page. One that's too wide for the page is shown cell by cell.

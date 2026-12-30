@@ -232,18 +232,28 @@ void reader_close(void)
 	app_set_screen(SCR_LIBRARY);
 }
 
+/* Reading time from the top of this page, at the library's 200 words a minute */
+static int minutes_left(void)
+{
+	rk_item* it    = cur();
+	double   words = it && it->word_count > 0 ? it->word_count : (double) A.d.total_len / 6;
+	int      m     = (int) (words * (1 - ts_page_fraction(&A.d, &A.L, A.page)) / 200 + 0.5);
+	return m ? m : 1;
+}
+
 /* ------------------------------------------------------------ drawing */
 
 static void footer(void)
 {
-	char clk[16], bat[16], mid[64];
+	char clk[16], bat[16], mid[96], left[32] = "";
 	app_clock(clk, sizeof(clk));
 	app_battery(bat, sizeof(bat));
-	snprintf(mid, sizeof(mid), "%zu / %zu \xC2\xB7 %d%%", A.page + 1, A.L.npages, progress_pct());
+	if (A.page + 1 < A.L.npages) snprintf(left, sizeof(left), " \xC2\xB7 %d min left", minutes_left());
+	snprintf(mid, sizeof(mid), "%zu / %zu \xC2\xB7 %d%%%s", A.page + 1, A.L.npages, progress_pct(), left);
 	int y = G.H - footer_h() + (footer_h() - S(14)) / 2, m = margin_px();
-	gfx_text(m, y, G.W / 3, clk, 0, S(14), AL_LEFT);
-	gfx_text(G.W / 3, y, G.W / 3, mid, 0, S(14), AL_CENTER);
-	gfx_text(G.W * 2 / 3, y, G.W / 3 - m, bat, 0, S(14), AL_RIGHT);
+	gfx_text(m, y, G.W / 5, clk, 0, S(14), AL_LEFT);
+	gfx_text(G.W / 5, y, G.W * 3 / 5, mid, 0, S(14), AL_CENTER);
+	gfx_text(G.W * 4 / 5, y, G.W / 5 - m, bat, 0, S(14), AL_RIGHT);
 }
 
 static void draw_menu(void)
