@@ -31,7 +31,8 @@ d = sys.argv[1]
 words = " ".join("Lorem ipsum dolor sit amet word%d" % k for k in range(150))
 for i in range(1, 5):
     open(f"{d}/a{i}.html", "w").write(
-        f"<!doctype html><html><head><title>Fixture article {i}</title></head><body><article>"
+        f"<!doctype html><html><head><title>Fixture article {i}</title><meta name='author' content='Ann Author'>"
+        f"<meta property='article:published_time' content='2025-03-31T10:00:00Z'></head><body><article>"
         f"<h1>Fixture article {i}</h1><p>{words}</p><p>Second paragraph with <b>bold</b> text.</p>"
         f"<figure><img src='/img{i}.png' width='200' height='100' alt='pic'><figcaption>A caption</figcaption></figure>"
         f"<p>{words}</p></article></body></html>")
@@ -182,5 +183,30 @@ wait $OAUTH || true
 grep -q "token saved" "$T/oauth" || fail "approval didn't give the Kindle a token: $(cat "$T/oauth")"
 OUT=$("$CLI" "$K" sync 2>/dev/null || true)
 echo "$OUT" | grep -q "rc=0 " || fail "sync with the approved token: $OUT"
+
+echo "R8. author and date, a tapped link, a picture, a note on an article"
+kept() { K1="$1" F="$2" python3 -c 'import json,os,sys; print([i.get(os.environ["F"], "") for i in json.load(open(sys.argv[1]))["items"] if i["id"] == os.environ["K1"]][0])' "$K/data/library.json"; }
+[ "$(kept "$ID1" authors)" = "Ann Author" ] || fail "author: $(kept "$ID1" authors)"
+[ "$(kept "$ID1" published)" = "2025-03-31" ] || fail "publication date: $(kept "$ID1" published)"
+"$CLI" "$K" tap-link "$PAGES/a2.html" >/dev/null
+"$CLI" "$K" tap-link "$PAGES/img3.png" >/dev/null
+OUT=$("$CLI" "$K" sync 2>/dev/null || true)
+echo "$OUT" | grep -q "rc=0 pushed=2 .*pending=0" || fail "saving tapped links: $OUT"
+wait_loaded
+OUT=$("$CLI" "$K" sync 2>/dev/null || true)
+echo "$OUT" | grep -q "rc=0 " || fail "sync after saving links: $OUT"
+"$CLI" "$K" list | grep "pinned" | grep -q "Fixture article 2" || fail "the tapped link's article didn't come: $("$CLI" "$K" list)"
+PIC=$(api "$B/api/bookmarks?limit=50" | python3 -c 'import json,sys; print(next((b["id"] for b in json.load(sys.stdin) if b["type"] == "photo"), ""))')
+[ -n "$PIC" ] || fail "Readeck didn't make a picture of an image's address"
+"$CLI" "$K" text "$PIC" | grep -q "^img" || fail "no page for the picture: $("$CLI" "$K" text "$PIC")"
+ls "$K/data/img/$PIC/" 2>/dev/null | grep -q . || fail "the picture wasn't downloaded"
+if grep -q '"server_notes":true' "$K/data/library.json"; then
+	"$CLI" "$K" note "$ID1" "a note from the Kindle" >/dev/null
+	run >/dev/null
+	[ "$(field "$ID1" note)" = "a note from the Kindle" ] || fail "note: $(field "$ID1" note)"
+	api -o /dev/null -X PATCH -d '{"note":"changed in Readeck"}' "$B/api/bookmarks/$ID1"
+	run >/dev/null
+	[ "$(kept "$ID1" note)" = "changed in Readeck" ] || fail "note from Readeck: $(kept "$ID1" note)"
+else echo "   (this Readeck has no notes on articles)"; fi
 
 echo "all real Readeck tests passed (Readeck $VERSION)"

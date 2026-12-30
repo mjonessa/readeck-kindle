@@ -198,6 +198,7 @@ void browse_action(const hit* h);
 void label_pick_draw(void);
 void label_pick_action(const hit* h);
 void log_draw(void);
+void item_length(const rk_item* it, char* out, size_t n); /* "24 min", or "picture" */
 void ask_open(int what, const char* text); /* the keyboard at the bottom, with a line to type in */
 void ask_draw(void);
 void note_open(const rk_item* it);         /* edit its note: A.note */

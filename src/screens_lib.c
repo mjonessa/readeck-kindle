@@ -14,7 +14,11 @@ static const char* const SORT_NAMES[SORT__COUNT] = { "Date added \xC2\xB7 newest
 	                                             "Title \xC2\xB7 A\xE2\x80\x93Z", "Shuffle" };
 static const char* const SORT_SHORT[SORT__COUNT] = { "Newest", "Oldest", "Shortest", "Longest", "Progress", "Site", "Title", "Shuffle" };
 
-static int minutes(const rk_item* it) { return it->word_count > 0 ? (it->word_count + 199) / 200 : 0; }
+void item_length(const rk_item* it, char* out, size_t n)
+{
+	if (it->picture[0]) snprintf(out, n, "picture");
+	else snprintf(out, n, "%d min", it->word_count > 0 ? (it->word_count + 199) / 200 : 0);
+}
 
 static void date_short(const char* iso, char* out, size_t n)
 {
@@ -347,9 +351,11 @@ void lib_draw(void)
 		int th = (nl > 0 ? nl : 1) * ui_line_h(tp);
 		char meta[300], d[24], prog[32] = "";
 		date_short(it->created, d, sizeof(d));
+		char len[24];
+		item_length(it, len, sizeof(len));
 		if (it->progress >= 100) snprintf(prog, sizeof(prog), " \xC2\xB7 read");
 		else if (it->progress > 0) snprintf(prog, sizeof(prog), " \xC2\xB7 %d%%", it->progress);
-		snprintf(meta, sizeof(meta), "%s%s%d min%s%s%s%s%s%s", it->site, it->site[0] ? " \xC2\xB7 " : "", minutes(it),
+		snprintf(meta, sizeof(meta), "%s%s%s%s%s%s%s%s%s", it->site, it->site[0] ? " \xC2\xB7 " : "", len,
 		         d[0] ? " \xC2\xB7 added " : "", d, prog, it->pinned ? " \xC2\xB7 pinned" : "",
 		         it->note[0] ? " \xC2\xB7 note" : "", item_is_favourite(it) ? " \xC2\xB7 \xE2\x98\x85" : "");
 		int my = ry + S(12) + th + S(8);
@@ -904,8 +910,11 @@ void browse_draw(void)
 		gfx_text_box(S(24), ry + S(10), G.W - S(180), th + S(4), bt, TX_BOLD, S(17), false, false);
 		char meta[300], d[24];
 		date_short(json_str(b, "created", ""), d, sizeof(d));
-		int wc = (int) json_num(b, "word_count", 0);
-		snprintf(meta, sizeof(meta), "%s \xC2\xB7 %d min \xC2\xB7 %s%s", json_str(b, "site_name", ""), wc > 0 ? (wc + 199) / 200 : 0, d,
+		int  wc = (int) json_num(b, "word_count", 0);
+		char len[24];
+		if (!wc && !strcmp(json_str(b, "type", ""), "photo")) snprintf(len, sizeof(len), "picture");
+		else snprintf(len, sizeof(len), "%d min", wc > 0 ? (wc + 199) / 200 : 0);
+		snprintf(meta, sizeof(meta), "%s \xC2\xB7 %s \xC2\xB7 %s%s", json_str(b, "site_name", ""), len, d,
 		         json_bool(b, "is_archived", false) ? " \xC2\xB7 archived" : "");
 		gfx_text(S(24), ry + S(14) + th, G.W - S(180), meta, TX_ITALIC, S(13), AL_LEFT);
 		ui_button(G.W - S(140), ry + (rh - S(46)) / 2, S(116), S(46), on ? "\xE2\x9C\x93 On Kindle" : "Get",

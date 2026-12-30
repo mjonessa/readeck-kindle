@@ -691,6 +691,10 @@ void reader_event(const in_event* ev)
 	case IN_HOLD_END:
 		if (!A.selecting) break;
 		A.selecting = false;
+		if (cur() && A.item->picture[0]) {
+			app_status("Readeck keeps no text for a picture, so there's nothing to highlight.");
+			break;
+		}
 		if (!A.d.v[A.sel_b0].path[0] && A.d.v[A.sel_b0].type != B_IMG) {
 			app_status("The title and site line can't be highlighted.");
 			break;
@@ -1072,8 +1076,9 @@ void end_draw(void)
 	int th = gfx_text_box(x, y, w, S(140), it ? it->title : "", TX_BOLD, S(26), false, true);
 	gfx_text_box(x, y, w, S(140), it ? it->title : "", TX_BOLD, S(26), false, false);
 	y += th + S(8);
-	char m[300];
-	snprintf(m, sizeof(m), "%s \xC2\xB7 %d min \xC2\xB7 finished %zu / %zu", it ? it->site : "", it && it->word_count ? (it->word_count + 199) / 200 : 0,
+	char m[300], len[24] = "";
+	if (it) item_length(it, len, sizeof(len));
+	snprintf(m, sizeof(m), "%s \xC2\xB7 %s \xC2\xB7 finished %zu / %zu", it ? it->site : "", len,
 	         A.L.npages, A.L.npages);
 	gfx_text(x, y, w, m, TX_ITALIC, S(15), AL_LEFT);
 	y += S(48);
@@ -1146,7 +1151,9 @@ void sleep_draw(void)
 		gfx_text_box(x, y, w, S(260), it->title, TX_BOLD, S(38), false, false);
 		y += th + S(14);
 		char m[200];
-		snprintf(m, sizeof(m), "%s \xC2\xB7 %d min", it->site, it->word_count ? (it->word_count + 199) / 200 : 0);
+		char len[24];
+		item_length(it, len, sizeof(len));
+		snprintf(m, sizeof(m), "%s \xC2\xB7 %s", it->site, len);
 		gfx_text(x, y, w, m, TX_ITALIC, S(17), AL_LEFT);
 		y += S(50);
 		gfx_frame(x, y, w - S(70), S(12), S(2), 0x00);

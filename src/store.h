@@ -21,7 +21,9 @@ typedef struct {
 	int    word_count;
 	int    server_progress;
 	bool   server_marked;
-	bool   has_article;
+	bool   has_article;      /* there's something to read here, a picture included */
+	char*  picture;          /* a bookmarked picture's address, "" for articles */
+	char*  about;            /* what Readeck says about that picture */
 	char*  labels[RK_MAX_LABELS];
 	int    nlabels;
 

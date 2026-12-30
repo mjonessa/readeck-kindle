@@ -388,6 +388,13 @@ static rk_item* apply_remote(rk_store* st, const jval* b, int* added)
 	it->server_marked   = json_bool(b, "is_marked", false);
 	it->has_article     = json_bool(b, "has_article", true) && (int) json_num(b, "state", 0) != 2;
 	it->word_count      = (int) json_num(b, "word_count", 0);
+	const jval* res = json_get(b, "resources");
+	const jval* img = res && res->type == J_OBJ ? json_get(res, "image") : NULL;
+	bool        pic = !strcmp(json_str(b, "type", ""), "photo") && !json_bool(b, "has_article", true) && (int) json_num(b, "state", 0) != 2 &&
+	           img && img->type == J_OBJ && *json_str(img, "src", "");
+	item_set_str(&it->picture, pic ? json_str(img, "src", "") : "");
+	item_set_str(&it->about, pic ? json_str(b, "description", "") : "");
+	if (pic) it->has_article = true; /* picture_article() makes one */
 	item_set_str(&it->title, json_str(b, "title", "(untitled)"));
 	const char* site = json_str(b, "site_name", NULL);
 	if (!site || !*site) site = json_str(b, "site", "");
@@ -868,11 +875,42 @@ static int got_article(ctx* c, rk_item* it, bool refresh, bool ask)
 	if (refresh || !c->cfg->download_images) it->image_tries = 0;
 	it->images_done = false;
 	it->hl_stale    = true;
-	if (c->cfg->download_images) rc = fetch_images(c, it, refresh);
+	if (c->cfg->download_images || it->picture[0]) rc = fetch_images(c, it, refresh);
 	if (!rc && ask) rc = merge_remote_highlights(c, it);
 	else if (!rc) merge_highlights(c, it, NULL);
 	store_measure(c->st, it);
 	c->res->downloaded++;
+	return rc;
+}
+
+static void put_escaped(sbuf* b, const char* t)
+{
+	for (; *t; t++) {
+		if (*t == '&') sb_puts(b, "&amp;");
+		else if (*t == '<') sb_puts(b, "&lt;");
+		else if (*t == '"') sb_puts(b, "&quot;");
+		else sb_putc(b, *t);
+	}
+}
+
+/* Readeck has no text for a bookmarked picture: write the page that shows it */
+static int picture_article(const rk_item* it, const char* path)
+{
+	sbuf b;
+	sb_init(&b);
+	sb_puts(&b, "<section><figure><img src=\"");
+	put_escaped(&b, it->picture);
+	sb_puts(&b, "\" alt=\"");
+	put_escaped(&b, it->title);
+	sb_puts(&b, "\">");
+	if (it->about[0] && strcmp(it->about, it->title)) {
+		sb_puts(&b, "<figcaption>");
+		put_escaped(&b, it->about);
+		sb_puts(&b, "</figcaption>");
+	}
+	sb_puts(&b, "</figure></section>\n");
+	int rc = write_file_atomic(path, b.s, b.len);
+	sb_free(&b);
 	return rc;
 }
 
@@ -882,6 +920,7 @@ static int fetch_item(ctx* c, rk_item* it, bool refresh)
 {
 	char path[1200];
 	store_article_path(c->st, it->id, path, sizeof(path));
+	if (it->picture[0] && !picture_article(it, path)) return got_article(c, it, refresh, false);
 	int code = api_article(&c->api, it->id, path);
 	if (code != 200) {
 		/* one bad article (e.g. a proxy 502 on a huge page, or a connection that's dropped every time)
@@ -1119,7 +1158,7 @@ static int fetch(ctx* c)
 				int      n = 0;
 				for (batched = i; batched < st->count && n < BATCH; batched++) {
 					rk_item* x = &st->items[batched];
-					if (sync_keep(x) && x->has_article && !x->downloaded && !x->excluded && !x->dl_failed) {
+					if (sync_keep(x) && x->has_article && !x->picture[0] && !x->downloaded && !x->excluded && !x->dl_failed) {
 						at[n]  = batched;
 						v[n++] = x;
 					}
@@ -1150,7 +1189,7 @@ static int fetch(ctx* c)
 	for (size_t i = 0; i < st->count; i++) {
 		rk_item* it = &st->items[i];
 		if (!it->downloaded || it->images_done) continue;
-		if (!c->cfg->download_images) { it->image_tries = 0; continue; } /* a fresh start when they're back on */
+		if (!c->cfg->download_images && !it->picture[0]) { it->image_tries = 0; continue; } /* a fresh start when they're back on */
 		if (tried[i]) continue; /* just now */
 		status(c, "Checking for missing images", 0, 0);
 		if (fetch_images(c, it, false)) { store_save(st); free(tried); return -1; }
@@ -1300,7 +1339,7 @@ int sync_run(const rk_config* cfg, rk_store* st, const char* tmp_dir, sync_statu
 	char key[300];
 	rule_summary(cfg, key, sizeof(key));
 	strncat(key, cfg->rule_collection, sizeof(key) - strlen(key) - 1);
-	strncat(key, "|2", sizeof(key) - strlen(key) - 1); /* raise it when apply_remote keeps something new: everything is read again once */
+	strncat(key, "|3", sizeof(key) - strlen(key) - 1); /* raise it when apply_remote keeps something new: everything is read again once */
 	bool force_full = strcmp(key, st->rule_key) != 0;
 	rc = collect(&c);
 	if (rc == 0) rc = pull(&c, force_full);

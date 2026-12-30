@@ -765,4 +765,18 @@ runn | grep -q "pushed=3 .*pending=0" || fail "sending changed notes"
 runn | grep -q "pushed=0 " || fail "notes were sent again"
 [ "$("$CLI" "$N" find theirs | cut -f1)" = "bm117" ] || fail "searching notes"
 
+echo "42. bookmarked pictures: a page with the picture and what Readeck says about it"
+post _set "{\"bm119\":{\"type\":\"photo\",\"has_article\":false,\"word_count\":0,\"description\":\"Rain & <b>sun\",\"note\":\"\",\"resources\":{\"image\":{\"src\":\"http://127.0.0.1:$PORT/img/photo.png?a=1&b=2\",\"width\":800,\"height\":600}}},
+\"bm118\":{\"type\":\"video\",\"has_article\":false,\"resources\":{\"image\":{\"src\":\"http://127.0.0.1:$PORT/img/still.png\"}}}}"
+fresh "rule = newest
+rule_count = 3
+download_images = no"
+out=$(runn) || true
+echo "$out" | grep -q "rc=0 .*downloaded=3 .*errors=0" || fail "syncing a picture: $out"
+"$CLI" "$N" list | grep -q "^bm119" || fail "the picture didn't come"
+"$CLI" "$N" list | grep -q "^bm118" && fail "a video has nothing to read"
+"$CLI" "$N" text bm119 | grep -q "^caption .*|Rain & <b>sun" || fail "its caption: $("$CLI" "$N" text bm119)"
+[ "$(nimg bm119)" = 1 ] || fail "the picture itself isn't here"
+runn | grep -q "downloaded=0 " || fail "the picture came twice"
+
 echo "all sync tests passed"

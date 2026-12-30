@@ -68,6 +68,8 @@ rk_item* store_add(rk_store* s, const char* id)
 	item_set_str(&it->url, "");
 	item_set_str(&it->authors, "");
 	item_set_str(&it->note, "");
+	item_set_str(&it->picture, "");
+	item_set_str(&it->about, "");
 	item_set_str(&it->note_base, "");
 	return it;
 }
@@ -80,6 +82,8 @@ static void item_free(rk_item* it)
 	free(it->authors);
 	free(it->note);
 	free(it->note_base);
+	free(it->picture);
+	free(it->about);
 	free(it->add_labels);
 	free(it->del_labels);
 	for (int i = 0; i < it->nlabels; i++) free(it->labels[i]);
@@ -377,6 +381,8 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 		it->mark_value       = json_bool(j, "mark_value", false);
 		it->want_note        = json_bool(j, "want_note", false);
 		item_set_str(&it->note, json_str(j, "note", ""));
+		item_set_str(&it->picture, json_str(j, "picture", ""));
+		item_set_str(&it->about, json_str(j, "about", ""));
 		item_set_str(&it->note_base, json_str(j, "note_base", ""));
 		it->changed_at       = (time_t) json_num(j, "changed_at", 0);
 		it->downloaded       = json_bool(j, "downloaded", false);
@@ -449,6 +455,10 @@ int store_save(rk_store* s)
 		sb_printf(&b, ",\"in_collection\":%s,\"archive_sent\":%s,\"dl_failed\":%s,\"images_done\":%s,\"image_tries\":%d,\"hl_stale\":%s",
 		          JB(it->in_collection), JB(it->archive_sent), JB(it->dl_failed), JB(it->images_done), it->image_tries,
 		          JB(it->hl_stale));
+		if (it->picture[0]) {
+			sb_puts(&b, ",\"picture\":"); sb_json_str(&b, it->picture);
+			sb_puts(&b, ",\"about\":"); sb_json_str(&b, it->about);
+		}
 		if (it->note[0]) { sb_puts(&b, ",\"note\":"); sb_json_str(&b, it->note); }
 		if (it->want_note) { sb_puts(&b, ",\"want_note\":true,\"note_base\":"); sb_json_str(&b, it->note_base); }
 		sb_puts(&b, ",\"add_labels\":"); sb_json_str(&b, it->add_labels ? it->add_labels : "");

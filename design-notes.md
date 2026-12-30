@@ -67,6 +67,10 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 - `note` is a bookmark field since Readeck 0.23. `server_notes` is set once an answer has the field; without it the app doesn't offer notes, since an older server would ignore them without a word.
 - A changed note keeps what Readeck had (`note_base`). Before sending it, push reads the bookmark: if the note there is neither that nor ours, both are kept, theirs first.
 
+## Bookmarked pictures
+- Readeck has no article for a bookmark of type `photo`. `apply_remote` keeps the picture's address and description, and `picture_article` writes a small page with them, so everything else treats it as an article. These aren't asked for in batches: the answer has no text for them.
+- `rule_key` ends in a number to raise when `apply_remote` starts keeping something new. The next sync then reads every bookmark again once.
+
 ## Search on the Kindle
 - `search.c` has no index: it parses every downloaded article (`html_to_doc`) and looks for the words in folded text (lower case, no accents, raised and lowered digits as digits). An article has to have every word, anywhere in its text, title, site, address, authors, labels or notes. `fold` keeps where each byte came from, for the snippet and to find the page.
 - Not measured on a Kindle yet. The time grows with the number of articles.
