@@ -9,6 +9,7 @@
 #include "../src/config.h"
 #include "../src/html.h"
 #include "../src/search.h"
+#include "../src/dict.h"
 #include "../src/store.h"
 #include "../src/sync.h"
 
@@ -155,6 +156,13 @@ int main(int argc, char** argv)
 		int  status = api_save_link(&a, argv[3], id, sizeof(id));
 		printf("save status=%d id=%s\n", status, id);
 		if (status < 200 || status >= 300) rc = 1;
+	} else if (!strcmp(cmd, "define") && argc >= 4) { /* look a word up in data/dict */
+		int n = 0;
+		snprintf(p, sizeof(p), "%s/dict", st.dir);
+		const char* dirs[2] = { p, cfg.dict_dir };
+		char*       html    = dict_define(dirs, 2, argv[3], &n);
+		printf("%d dictionaries\n%s\n", n, html ? html : "nothing");
+		free(html);
 	} else if (!strcmp(cmd, "find") && argc >= 4) { /* on the Kindle */
 		search_query q;
 		char         snip[200];

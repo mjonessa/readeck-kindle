@@ -124,7 +124,7 @@ typedef struct {
 #include <stddef.h>
 static const field FIELDS[] = {
 	F_STR(server, true),        F_STR(ca_bundle, false),    F_STR(curl, false),       F_STR(update_repo, false),
-	F_STR(data_dir, false),     F_STR(own_font, true),      F_STR(kindle_font, true), F_STR(kindle_fonts_dir, false),      F_ENUM(rule, RULES),      F_INT(rule_count, true),
+	F_STR(data_dir, false),     F_STR(own_font, true), F_STR(dict_dir, false),      F_STR(kindle_font, true), F_STR(kindle_fonts_dir, false),      F_ENUM(rule, RULES),      F_INT(rule_count, true),
 	F_ENUM(pool, POOLS),        F_STR(rule_label, true),    F_STR(rule_collection, true), F_STR(rule_collection_name, true),
 	F_INT(sync_open_after_min, true),    F_BOOL(rule_favs, true),  F_ENUM(shuffle, SHUFFLES),
 	F_BOOL(sync_on_start, true), F_BOOL(sync_on_exit, true), F_INT(max_articles, true), F_BOOL(download_images, true),

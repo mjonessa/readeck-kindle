@@ -450,7 +450,8 @@ static void draw_select_bar(void)
 		gfx_text(bx + S(30), by + S(15), cw - S(34), names[i], 0, S(13), AL_LEFT);
 		ui_hit(bx, by, cw, S(44), A_SEL_COLOR, i);
 	}
-	int bw = (w - S(28) - S(12)) / 3, by = y + S(70);
+	int bw = (w - S(28) - S(18)) / 4, by = y + S(70);
+	ui_button(x + S(14) + 3 * (bw + S(6)), by, bw, S(50), "Look up", BTN_THIN, S(15), A_SEL_DICT, 0);
 	if (A.sel_hl >= 0) {
 		ui_button(x + S(14), by, bw, S(50), "Save", BTN_PRIMARY, S(15), A_SEL_SAVE, 0);
 		ui_button(x + S(14) + bw + S(6), by, bw, S(50), "Note\xE2\x80\xA6", BTN_THIN, S(15), A_SEL_NOTE, 0);
@@ -460,6 +461,73 @@ static void draw_select_bar(void)
 		ui_button(x + S(14) + bw + S(6), by, bw, S(50), "Add note\xE2\x80\xA6", BTN_THIN, S(15), A_SEL_NOTE, 0);
 		ui_button(x + S(14) + 2 * (bw + S(6)), by, bw, S(50), "Cancel", BTN_THIN, S(15), A_SEL_CANCEL, 0);
 	}
+}
+
+static doc       DD; /* what the dictionaries say, laid out like an article */
+static ts_layout DL;
+static size_t    dict_page;
+
+static void dict_close(void)
+{
+	doc_free(&DD);
+	ts_free(&DL);
+}
+
+static int dict_h(void) { return G.H * 11 / 20; }
+
+static bool dict_open(const char* word)
+{
+	char own[1100], msg[160];
+	snprintf(own, sizeof(own), "%s/dict", A.st.dir);
+	const char* dirs[3] = { own, A.cfg.dict_dir, "/mnt/us/koreader/data/dict" };
+	int         found   = 0;
+	app_status("Looking it up\xE2\x80\xA6");
+	char* html = strlen(word) < 80 ? dict_define(dirs, 3, word, &found) : dict_define(dirs, 3, "", &found);
+	if (!html) {
+		if (!found) snprintf(msg, sizeof(msg), "No dictionary here yet. Put StarDict files in readeck/data/dict.");
+		else snprintf(msg, sizeof(msg), strlen(word) < 80 ? "Not in the dictionary: %s" : "That's too much to look up. Hold one word.", word);
+		A.ov = OV_NONE;
+		app_redraw(false);
+		app_status(msg);
+		return false;
+	}
+	dict_close();
+	html_to_doc(html, &DD);
+	free(html);
+	ts_params p = { 0 };
+	p.x         = S(24);
+	p.y         = G.H - dict_h() + S(60);
+	p.w         = G.W - S(48);
+	p.h         = dict_h() - S(64);
+	p.cols      = 1;
+	p.body_px   = app_body_px() * 9 / 10;
+	p.spacing   = 1.35f;
+	ts_layout_doc(&DD, &p, &DL);
+	dict_page = 0;
+	A.ov      = OV_DICT;
+	app_redraw(false);
+	return true;
+}
+
+static void draw_dict(void)
+{
+	int  h = dict_h(), y = G.H - h;
+	char pg[32];
+	gfx_fill(0, y, G.W, h, 0xFF);
+	gfx_fill(0, y, G.W, S(2), 0x00);
+	ui_hit(0, y, G.W / 3, h, A_DICT_PREV, 0);
+	ui_hit(G.W / 3, y, G.W - G.W / 3, h, A_DICT_NEXT, 0);
+	snprintf(pg, sizeof(pg), "%zu / %zu", dict_page + 1, DL.npages);
+	if (DL.npages > 1) gfx_text(S(24), y + S(22), S(200), pg, 0, S(14), AL_LEFT);
+	ui_button(G.W - S(110), y + S(8), S(90), S(44), "Close", BTN_THIN, S(15), A_DICT_CLOSE, 0);
+	ts_draw_page(&DD, &DL, dict_page, NULL, NULL, 0, 0, 0, 0);
+}
+
+static void dict_turn(int dir)
+{
+	if (dir > 0 ? dict_page + 1 >= DL.npages : !dict_page) return;
+	dict_page += (size_t) dir;
+	app_redraw(false);
 }
 
 /* The article a link goes to, if it's on the Kindle. "#part" at the end doesn't make it another. */
@@ -512,7 +580,7 @@ static void draw_note_keyboard(void)
 
 void reader_draw(void)
 {
-	bool sel = A.selecting || A.ov == OV_SELECT;
+	bool sel = A.selecting || A.ov == OV_SELECT || A.ov == OV_DICT;
 	ts_draw_page(&A.d, &A.L, A.page, hl_cb, NULL, sel ? A.sel_b0 : 0, sel ? A.sel_o0 : 0, sel ? A.sel_b1 : 0, sel ? A.sel_o1 : 0);
 	footer();
 	if (A.L.npages && A.page + 1 == A.L.npages && A.ov == OV_NONE) {
@@ -525,6 +593,7 @@ void reader_draw(void)
 	case OV_LIGHT: draw_light_sheet(); break;
 	case OV_SELECT: draw_select_bar(); break;
 	case OV_LINK: draw_link_bar(); break;
+	case OV_DICT: draw_dict(); break;
 	case OV_KEYBOARD: draw_note_keyboard(); break;
 	default: break;
 	}
@@ -658,6 +727,10 @@ static bool word_at(int x, int y, bool start)
 
 void reader_event(const in_event* ev)
 {
+	if (A.ov == OV_DICT && (ev->kind == IN_KEY_FWD || ev->kind == IN_KEY_BACK || ev->kind == IN_SWIPE)) {
+		dict_turn(ev->kind == IN_KEY_FWD || (ev->kind == IN_SWIPE && ev->dx < 0) ? 1 : -1);
+		return;
+	}
 	switch (ev->kind) {
 	case IN_KEY_FWD: if (A.ov == OV_KEYBOARD) break; /* a brush of the page button mustn't lose the note */
 		if (A.ov == OV_NONE) turn(1); else { A.ov = OV_NONE; app_redraw(false); } break;
@@ -833,8 +906,25 @@ void reader_action(const hit* h, const in_event* ev)
 				put_highlight(x);
 			}
 			break;
+		case A_SEL_DICT: {
+			sbuf t;
+			sb_init(&t);
+			sel_text(&t);
+			bool ok = dict_open(t.s ? t.s : "");
+			sb_free(&t);
+			if (!ok) A.sel_b0 = A.sel_b1 = A.sel_o0 = A.sel_o1 = 0;
+			return;
+		}
 		case A_SEL_CANCEL: break;
 		}
+		A.ov     = OV_NONE;
+		A.sel_b0 = A.sel_b1 = A.sel_o0 = A.sel_o1 = 0;
+		app_redraw(false);
+		return;
+	}
+	if (A.ov == OV_DICT) {
+		if (h && (h->action == A_DICT_PREV || h->action == A_DICT_NEXT)) { dict_turn(h->action == A_DICT_NEXT ? 1 : -1); return; }
+		dict_close();
 		A.ov     = OV_NONE;
 		A.sel_b0 = A.sel_b1 = A.sel_o0 = A.sel_o1 = 0;
 		app_redraw(false);

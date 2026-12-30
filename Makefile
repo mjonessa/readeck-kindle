@@ -11,7 +11,7 @@
 CROSS_TC   ?= arm-kindlehf-linux-gnueabihf
 FBINK_DIR  ?= third_party/FBInk
 FBINK_REV  ?= bab62e9
-CORE := src/json.c src/http.c src/store.c src/sync.c src/config.c src/html.c src/api.c src/search.c
+CORE := src/json.c src/http.c src/store.c src/sync.c src/config.c src/html.c src/api.c src/search.c src/dict.c
 APP  := src/main.c src/screens_lib.c src/screens_settings.c src/screens_reader.c src/ui.c src/gfx.c src/input.c \
         src/device.c src/setupd.c src/typeset.c src/sha256.c third_party/qrcodegen/qrcodegen.c
 CFLAGS ?= -O2

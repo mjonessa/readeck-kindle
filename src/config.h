@@ -28,6 +28,7 @@ typedef struct {
 	char base_dir[512];
 	char data_dir[512];
 	char fonts_dir[512];
+	char dict_dir[512]; /* more dictionaries, besides data/dict and KOReader's */
 	char own_font[512]; /* regular face of "My fonts"; siblings found by name */
 	char kindle_font[64];  /* FONT_KINDLE: a family from kindle_fonts_dir, e.g. "Bookerly" */
 	char kindle_fonts_dir[512]; /* the Kindle's own fonts (default /usr/java/lib/fonts) */

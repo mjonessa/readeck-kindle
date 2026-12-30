@@ -71,6 +71,11 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 - Readeck has no article for a bookmark of type `photo`. `apply_remote` keeps the picture's address and description, and `picture_article` writes a small page with them, so everything else treats it as an article. These aren't asked for in batches: the answer has no text for them.
 - `rule_key` ends in a number to raise when `apply_remote` starts keeping something new. The next sync then reads every bookmark again once.
 
+## Dictionary
+- `dict.c` reads StarDict files directly, with its own small inflate for `.dict.dz`, so there's no new library to ship. An index is read from start to end for each word; not measured on a Kindle yet.
+- The best form of the word that a dictionary has wins: the word itself, then without its English ending. A `.syn` file covers other languages' forms.
+- What it finds becomes a `doc` laid out by the typesetter, so HTML and XDXF entries keep their bold and italics. Sounds and pictures are left out.
+
 ## Search on the Kindle
 - `search.c` has no index: it parses every downloaded article (`html_to_doc`) and looks for the words in folded text (lower case, no accents, raised and lowered digits as digits). An article has to have every word, anywhere in its text, title, site, address, authors, labels or notes. `fold` keeps where each byte came from, for the snippet and to find the page.
 - Not measured on a Kindle yet. The time grows with the number of articles.

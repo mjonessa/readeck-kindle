@@ -180,6 +180,20 @@ quit
 EOF
 RK_NO_SYNC=1 run "$S"
 
+echo "6c. look a word up"
+python3 "$ROOT/tools/make_dict.py" "$T/base/data/dict"
+cat >"$S" <<'EOF'
+tap 600 340
+hold 230 730
+release 230 730
+tap 1060 1450
+shot 33e_look_up
+key fwd
+tap 1140 800
+quit
+EOF
+RK_NO_SYNC=1 run "$S"
+
 echo "7. auto-rotate follows the accelerometer"
 # settings.json (written by the app) wins over config.ini
 cp "$T/base/data/settings.json" "$T/settings.keep"

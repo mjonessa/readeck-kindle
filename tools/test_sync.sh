@@ -779,4 +779,29 @@ echo "$out" | grep -q "rc=0 .*downloaded=3 .*errors=0" || fail "syncing a pictur
 [ "$(nimg bm119)" = 1 ] || fail "the picture itself isn't here"
 runn | grep -q "downloaded=0 " || fail "the picture came twice"
 
+echo "43. dictionaries: StarDict, packed or not, other forms of a word, broken files"
+define() { "$CLI" "$N" define "$1"; }
+define run | grep -q "^0 dictionaries" || fail "dictionaries out of nowhere"
+python3 "$(dirname "$0")/make_dict.py" "$N/data/dict"
+define "harbour" | grep -q "ships shelter.*Long entry. The end.</p>" || fail "an entry across pieces of a .dz: $(define harbour)"
+define "Harbours," | grep -q "ships shelter" || fail "a plural"
+define "“running”" | grep -q "To go fast" || fail "running"
+define run | grep -q "<p>rʌn</p><p>plain text</p><div>.*course</div>" || fail "several fields: $(define run)"
+define lying | grep -q "nothing" || fail "lying is beyond these rules"
+[ "$(define TABLE | grep -o "Furniture\|Rows" | wc -l | tr -d ' ')" = 2 ] || fail "both tables: $(define TABLE)"
+define "ÉTÉS" | grep -q "summer &lt; autumn<br>second line" || fail "a .syn, 64 bits, .idx.gz: $(define ÉTÉS)"
+define mots | grep -q "<p>word</p>" || fail "mots"
+define "zebra" | grep -q "nothing" || fail "zebra"
+for f in english/english.dict.dz english/english.idx french/french.idx.gz french/french.syn mixed/mixed.dict; do
+	python3 - "$N/data/dict/$f" <<'P'
+import random, sys
+random.seed(7)
+d = bytearray(open(sys.argv[1], "rb").read())
+for i in range(len(d) // 20 + 2): d[random.randrange(len(d))] = random.randrange(256)
+open(sys.argv[1], "wb").write(d[:len(d) * 9 // 10])
+P
+done
+for w in harbour run mots été a0400; do define "$w" >/dev/null || fail "broken dictionary files: $w"; done
+"$CLI" "$N" list >/dev/null
+
 echo "all sync tests passed"

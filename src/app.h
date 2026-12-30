@@ -4,6 +4,7 @@
 
 #include "api.h"
 #include "config.h"
+#include "dict.h"
 #include "html.h"
 #include "input.h"
 #include "search.h"
@@ -38,6 +39,7 @@ typedef enum {
 	OV_LIGHT,       /* frontlight */
 	OV_SELECT,      /* highlight toolbar */
 	OV_LINK,        /* reader: a tapped link */
+	OV_DICT,        /* reader: what the dictionaries say */
 	OV_KEYBOARD,    /* note editor in the reader */
 	OV_COLLECTION,  /* pick a Readeck collection for the sync rule */
 	OV_INPUT,       /* type a search or a link to save (library, Browse, Contents) */
@@ -161,7 +163,7 @@ enum {
 	/* reader */
 	A_RD_LIBRARY = 700, A_RD_CONTENTS, A_RD_TEXT, A_RD_LIGHT, A_RD_FINISH, A_RD_ARCHIVE, A_RD_SLIDER, A_RD_START,
 	A_TX_ROW, A_TX_DONE, A_FONT_PICK, A_FONT_BACK, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
-	A_SEL_COLOR, A_SEL_SAVE, A_SEL_NOTE, A_SEL_CANCEL, A_SEL_REMOVE, A_LINK_SAVE, A_LINK_OPEN, A_LINK_CANCEL,
+	A_SEL_COLOR, A_SEL_SAVE, A_SEL_NOTE, A_SEL_CANCEL, A_SEL_REMOVE, A_SEL_DICT, A_DICT_PREV, A_DICT_NEXT, A_DICT_CLOSE, A_LINK_SAVE, A_LINK_OPEN, A_LINK_CANCEL,
 	A_CT_BACK, A_CT_TAB, A_CT_GO, A_CT_GOTO, A_CT_PREV, A_CT_NEXT, A_CT_FIND, A_CT_NOTE,
 	A_END_ARCHIVE, A_END_READ, A_END_LEAVE, A_END_FAV, A_END_BACK, A_END_NEXT,
 	A_LOG_BACK,

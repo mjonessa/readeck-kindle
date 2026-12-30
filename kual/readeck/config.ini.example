@@ -22,6 +22,7 @@
 # show_end_screen = true
 
 # Reading
+# dict_dir =              # another folder with StarDict dictionaries (data/dict and KOReader's are always used)
 # font = serif            # serif | sans | own (fonts/own/*.ttf) | kindle (one of the Kindle's own, below)
 # kindle_font = Bookerly   # Bookerly, Caecilia, Palatino, Baskerville, Helvetica, Futura, Amazon Ember, OpenDyslexic
 # kindle_fonts_dir = /usr/java/lib/fonts
