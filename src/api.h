@@ -47,9 +47,13 @@ int   api_article(api_ctx* a, const char* id, const char* out_path);
 /* Save a link to Readeck (POST /api/bookmarks). Returns the HTTP status (202 when accepted;
  * Readeck then extracts it in the background); id gets the new bookmark's id when the server says. */
 int   api_save_link(api_ctx* a, const char* url, char* id, size_t n);
+/* An image: url is a path on the server or a full address. The token goes along only to our server. */
 int   api_download(api_ctx* a, const char* url, const char* out_path);
 jval* api_info(api_ctx* a);    /* /api/info, NULL if absent (older Readeck) */
 int   api_profile(api_ctx* a); /* HTTP status of GET /api/profile (token check) */
+
+/* Same request; account gets the user name ("" if the server won't say) */
+int   api_account(api_ctx* a, char* account, size_t n);
 
 /* Annotations */
 jval* api_annotations(api_ctx* a, const char* id);

@@ -292,4 +292,192 @@ sh "$KB/bin/rollback.sh" >/dev/null || fail "rollback"
 [ "$(cat "$KB/data/library.json")" = mine ] || fail "rollback touched the library"
 [ -d "$KB/.previous" ] && fail ".previous kept after rollback"
 
+# ---- a Readeck with untouched bookmarks for the rest, and somebody else's, with other ids
+PORT3=${PORT3:-8767}
+PORT4=${PORT4:-8768}
+MOCK_IDS=other MOCK_USER=someone python3 "$(dirname "$0")/mock_readeck.py" $PORT3 8 &
+MOCK3=$!
+python3 "$(dirname "$0")/mock_readeck.py" $PORT4 120 &
+MOCK4=$!
+trap 'kill $MOCK $MOCK3 $MOCK4 2>/dev/null; rm -rf "$T"' EXIT
+sleep 1
+PORT=$PORT4
+N="$T/new"
+fresh() { rm -rf "$N"; mkdir -p "$N"; cfgn $PORT "$1"; }
+cfgn() { printf 'server = http://127.0.0.1:%s\ntoken = testtoken\n%s\n' "$1" "$2" >"$N/config.ini"; }
+runn() { "$CLI" "$N" sync 2>/dev/null || true; }
+post() { curl -s -XPOST "localhost:$PORT/$1" -d "$2" >/dev/null; }
+images() { curl -s "localhost:$1/_images"; }
+anns() { curl -s "localhost:$PORT/_state" | ID="$1" python3 -c 'import json,os,sys; print(" ".join(sorted("%s-%s:%s" % (a["start_offset"], a["end_offset"], a["color"]) for a in json.load(sys.stdin)["annotations"].get(os.environ["ID"], {}).values())))'; }
+nimg() { ls "$N/data/img/$1" 2>/dev/null | wc -l | tr -d ' '; }
+bm() { printf '{"%s":{"id":"%s","title":"%s","site_name":"x","url":"u","created":"%s","read_progress":0,"is_archived":false,"is_marked":false,"labels":[],"has_article":true,"state":0,"word_count":900,%s}}' "$1" "$1" "$1" "$2" "$3"; }
+
+echo "19. the API token goes to the Readeck server only, not to other sites with images"
+post _set "$(bm tok1 2099-03-01T00:00:00Z "\"_html\":\"<p>x</p><img src='http://127.0.0.1:$PORT3/img/elsewhere.png'><img src='http://127.0.0.1:$PORT/img/ours.png'><img src='/img/redirect/http://127.0.0.1:$PORT3/img/redirected.png'><img src='http://127.0.0.1:$PORT@localhost:$PORT3/img/trick.png'>\"")"
+fresh "rule = newest
+rule_count = 1"
+runn | grep -q "rc=0 .*downloaded=1" || fail "sync with images elsewhere"
+[ "$(nimg tok1)" = 4 ] || fail "images not all downloaded: $(ls "$N/data/img/tok1")"
+images $PORT3 | grep -q elsewhere || fail "the other site wasn't asked for its image"
+images $PORT3 | grep -q redirected || fail "the redirect wasn't followed"
+images $PORT3 | grep -q trick || fail "the user@host image wasn't asked for"
+images $PORT3 | grep -q Bearer && fail "the token went to another site: $(images $PORT3)"
+images $PORT | grep -q 'ours.png", "Bearer testtoken"' || fail "our own server no longer gets the token"
+post _set '{"tok1":null}'
+
+echo "20. an article whose connection drops doesn't stop the others"
+post _set '{"bm119":{"_article_drop":true}}'
+fresh "rule = newest
+rule_count = 20"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*downloaded=19 .*not_downloaded=1" || fail "a dropped article: $OUT"
+post _set '{"bm119":{"_article_drop":false}}'
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*downloaded=1 .*not_downloaded=0" || fail "dropped article retry: $OUT"
+# several in a row are still just bad articles while the server answers
+post _set '{"bm118":{"_article_drop":true},"bm117":{"_article_drop":true},"bm116":{"_article_drop":true},"bm115":{"_article_drop":true}}'
+fresh "rule = newest
+rule_count = 20"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*downloaded=16 .*not_downloaded=4" || fail "four dropped articles: $OUT"
+post _set '{"bm118":{"_article_drop":false},"bm117":{"_article_drop":false},"bm116":{"_article_drop":false},"bm115":{"_article_drop":false}}'
+
+echo "21. highlights made and changed while a sync is sending others: each goes up once, none is lost"
+fresh "rule = newest
+rule_count = 10"
+runn >/dev/null
+hl() { RK_AS_READER=1 "$CLI" "$N" "$@"; }
+hl hl bm112 "section/p[2]" 0 5 red
+hl hl bm112 "section/p[2]" 10 15 blue
+KEY=$(hl hls bm112 | awk '/ 0-5 /{print $1}')
+post _delay '{"annotation":1}'
+runn >"$T/out" &
+SYNC=$!
+sleep 0.6
+hl hl bm112 "section/p[2]" 20 25 green      # new, while the first is on its way
+hl hledit bm112 "$KEY" yellow                # and that one changed
+wait $SYNC
+post _delay '{"annotation":0}'
+grep -q "rc=0 " "$T/out" || fail "sync while highlighting: $(cat "$T/out")"
+runn >/dev/null
+runn >/dev/null
+[ "$(anns bm112)" = "0-5:yellow 10-15:blue 20-25:green" ] || fail "highlights on the server: $(anns bm112)"
+[ "$(hl hls bm112 | grep -c .)" = 3 ] || fail "highlights on the Kindle: $(hl hls bm112)"
+hl hls bm112 | grep -q dirty && fail "a sent highlight still counts as unsent"
+# files from before highlights had keys
+printf '[{"id":"","start_selector":"section/p[3]","start_offset":1,"end_selector":"section/p[3]","end_offset":4,"color":"red","text":"old","note":"","dirty":true,"deleted":false,"created":5}]' >"$N/data/hl/bm111.json"
+runn | grep -q "highlights=1" || fail "a highlight from an older version wasn't sent"
+runn >/dev/null
+[ "$(anns bm111)" = "1-4:red" ] || fail "old highlight file: $(anns bm111)"
+
+echo "22. a highlight Readeck won't take survives archiving, here or in Readeck"
+post _fail '{"annotation":500}'
+"$CLI" "$N" hl bm113 "section/p[2]" 0 5 red
+"$CLI" "$N" hl bm114 "section/p[2]" 0 5 red
+"$CLI" "$N" archive bm113
+post _set '{"bm114":{"is_archived":true}}'
+OUT=$(runn)
+echo "$OUT" | grep -q "didn't accept a highlight" || fail "refused highlight not reported: $OUT"
+[ "$(srv bm113 "b['is_archived']")" = True ] || fail "the archiving itself didn't go up"
+for id in bm113 bm114; do
+	"$CLI" "$N" hls $id | grep -q "0-5 red dirty" || fail "highlight on $id lost"
+	[ -s "$N/data/articles/$id.html" ] || fail "article $id dropped with an unsent highlight"
+done
+cfgn $PORT "rule = newest
+rule_count = 11" # a changed rule: full pull
+runn >/dev/null
+"$CLI" "$N" hls bm113 | grep -q dirty && "$CLI" "$N" hls bm114 | grep -q dirty || fail "highlight lost in a full pull"
+post _fail '{"annotation":0}'
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*highlights=2" || fail "highlights not sent once Readeck takes them: $OUT"
+[ "$(anns bm113) $(anns bm114)" = "0-5:red 0-5:red" ] || fail "highlights on the server"
+"$CLI" "$N" list all | grep -q "^bm11[34]" && fail "archived articles kept after their highlights were sent"
+
+echo "23. missing images come at the next sync"
+post _fail '{"image":503}'
+fresh "rule = newest
+rule_count = 3"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*downloaded=3 .*images_missing=3" || fail "missing images not reported: $OUT"
+post _fail '{"image":0}'
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*downloaded=0 .*images_missing=0" || fail "missing images retry: $OUT"
+[ "$(nimg bm119)" = 1 ] || fail "missing image not fetched"
+# switched off and on again
+fresh "rule = newest
+rule_count = 3
+download_images = false"
+runn >/dev/null
+[ "$(nimg bm119)" = 0 ] || fail "images downloaded though switched off"
+cfgn $PORT "rule = newest
+rule_count = 3"
+runn >/dev/null
+[ "$(nimg bm119)" = 1 ] || fail "no images after switching them back on"
+# one that doesn't exist is given up on
+post _fail '{"image":404}'
+fresh "rule = newest
+rule_count = 1"
+for i in 1 2 3; do runn >/dev/null; done
+I0=$(images $PORT | grep -o pic1 | wc -l)
+runn | grep -q "images_missing=0" || fail "a missing image is reported for ever"
+[ "$I0" = "$(images $PORT | grep -o pic1 | wc -l)" ] || fail "a 404 image is asked for at every sync"
+post _fail '{"image":0}'
+
+echo "24. another server: its articles replace the old ones; unsent changes are never dropped unasked"
+fresh "rule = newest
+rule_count = 20"
+runn >/dev/null
+cfgn $PORT3 "rule = newest
+rule_count = 20"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*downloaded=8" || fail "switching server: $OUT"
+"$CLI" "$N" list all | grep -v "^other" | grep -q . && fail "articles from the old server are still there"
+ls "$N/data/articles" | grep -q "^bm" && fail "files from the old server are still there"
+"$CLI" "$N" progress other003 40
+"$CLI" "$N" hl other004 "section/p[2]" 0 5 red
+cfgn $PORT "rule = newest
+rule_count = 20"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=-2 .*unsent changes in 2 articles for http://127.0.0.1:$PORT3" || fail "unsent changes for the old server: $OUT"
+"$CLI" "$N" list | grep -q "^other003	 40% dirty" && "$CLI" "$N" hls other004 | grep -q dirty || fail "unsent change dropped without asking"
+curl -s "localhost:$PORT/_log" | grep -q "PATCH[^,]*other\|POST[^,]*other" && fail "a change for the old server went to the new one"
+cfgn $PORT3 "rule = newest
+rule_count = 20"
+runn | grep -q "rc=0 pushed=1 .*highlights=1" || fail "going back to the old server doesn't send the changes"
+"$CLI" "$N" progress other003 50
+cfgn $PORT "rule = newest
+rule_count = 20"
+"$CLI" "$N" forget
+runn | grep -q "rc=0 .*downloaded=20" || fail "switching after letting the changes go"
+
+echo "25. the same account again, or the same Readeck at a new address, keeps everything"
+"$CLI" "$N" pin bm117
+"$CLI" "$N" fav bm116 1
+printf 'server = http://localhost:%s\ntoken = testtoken\nrule = newest\nrule_count = 20\n' $PORT >"$N/config.ini"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 pushed=1 added=0 removed=0 downloaded=0" || fail "new address: $OUT"
+"$CLI" "$N" list | grep -q "^bm117.*pinned" || fail "pin lost with a new address"
+# a library from before this was recorded
+python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d.pop("owner_server"); d.pop("owner_account"); json.dump(d,open(p,"w"))' "$N/data/library.json"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 pushed=0 added=0 removed=0 downloaded=0" || fail "library from an older version: $OUT"
+grep -q '"owner_account":"jonesy"' "$N/data/library.json" || fail "owner not recorded"
+
+echo "26. re-download: a failure keeps the old copy; it works on images too"
+A="$N/data/articles/bm115.html"; IMG="$N/data/img/bm115/$(ls "$N/data/img/bm115")"
+printf old >"$IMG"; echo old >"$A"; echo x >"$N/data/img/bm115/unused.png"
+post _set '{"bm115":{"_article_status":502}}'
+"$CLI" "$N" refetch bm115 2>/dev/null | grep -q "rc=-1 .*HTTP 502" || fail "failed re-download not reported"
+[ "$(cat "$A")" = old ] && [ "$(cat "$IMG")" = old ] || fail "failed re-download lost the copy"
+post _set '{"bm115":{"_article_status":0}}'
+cp "$N/config.ini" "$T/config.keep"
+cfgn 8799 ""
+"$CLI" "$N" refetch bm115 >/dev/null 2>&1 && fail "offline re-download worked?"
+[ "$(cat "$A")" = old ] || fail "offline re-download lost the copy"
+cp "$T/config.keep" "$N/config.ini"
+"$CLI" "$N" refetch bm115 2>/dev/null | grep -q "rc=0" || fail "re-download"
+grep -q "Filler paragraph" "$A" || fail "article not refreshed"
+[ "$(head -c 4 "$IMG" | tail -c 3)" = PNG ] || fail "image not refreshed"
+[ -f "$N/data/img/bm115/unused.png" ] && fail "image the article no longer uses left behind"
+
 echo "all sync tests passed"

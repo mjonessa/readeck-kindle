@@ -1,6 +1,8 @@
 /* CLI for exercising sync without the UI (also used by bin/sync.sh on the Kindle):
  *   rk-cli <base_dir> sync | list [all] | progress <id> <pct> | archive <id> | fav <id> 0|1
  *          label <id> +name|-name | pin <id> | exclude <id> | fetch <id> | oauth | hl <id> <sel> <a> <b> <color>
+ *          hledit <id> <highlight> <color> | hldel <id> <highlight> (its Readeck id, or its key from "hls")
+ *          refetch <id> (re-download) | forget (empty the library, e.g. to change server with unsent changes)
  *          save <url> (save a link to Readeck) | search <text> (list matching server bookmarks)
  */
 #include "../src/api.h"
@@ -35,7 +37,8 @@ int main(int argc, char** argv)
 	settings_load(&cfg);
 	/* the app (or another rk-cli) has the library: a sync just skips, other commands wait a little */
 	bool is_sync = !strcmp(argv[2], "sync");
-	int  lock    = store_lock(cfg.data_dir, is_sync ? 0 : 30);
+	bool is_hl   = !strncmp(argv[2], "hl", 2); /* only touches one highlights file, which has its own lock */
+	int  lock    = getenv("RK_AS_READER") && is_hl ? -2 : store_lock(cfg.data_dir, is_sync ? 0 : 30); /* tests: highlight during a sync, as the app does */
 	if (lock == -1) {
 		if (is_sync) printf("rc=-3 busy: Readeck or another sync is using the library\n");
 		else fprintf(stderr, "the library is in use (Readeck is open or a sync is running)\n");
@@ -51,8 +54,8 @@ int main(int argc, char** argv)
 	if (!strcmp(cmd, "sync")) {
 		sync_result r;
 		rc = sync_run(&cfg, &st, tmp, getenv("RK_QUIET") ? NULL : cb, NULL, &r);
-		printf("rc=%d pushed=%d added=%d removed=%d downloaded=%d highlights=%d errors=%d not_downloaded=%d pending=%d %s\n", rc,
-		       r.pushed, r.added, r.removed, r.downloaded, r.highlights, r.errors, r.not_downloaded, r.pending, r.error);
+		printf("rc=%d pushed=%d added=%d removed=%d downloaded=%d highlights=%d errors=%d not_downloaded=%d images_missing=%d pending=%d %s\n", rc,
+		       r.pushed, r.added, r.removed, r.downloaded, r.highlights, r.errors, r.not_downloaded, r.images_missing, r.pending, r.error);
 		if (getenv("RK_DETAIL")) fputs(r.detail, stdout);
 	} else if (!strcmp(cmd, "list")) {
 		bool all = argc >= 4 && !strcmp(argv[3], "all");
@@ -77,36 +80,39 @@ int main(int argc, char** argv)
 	} else if (!strcmp(cmd, "exclude") && it) {
 		it->excluded = true;
 		it->pinned   = false;
-	} else if (!strcmp(cmd, "fetch") && argc >= 4) {
+	} else if (!strcmp(cmd, "forget")) {
+		store_reset(&st);
+	} else if ((!strcmp(cmd, "fetch") || !strcmp(cmd, "refetch")) && argc >= 4) {
 		char err[256] = "";
-		rc = sync_fetch_one(&cfg, &st, tmp, argv[3], err, sizeof(err));
+		rc = sync_fetch_one(&cfg, &st, tmp, argv[3], cmd[0] == 'r', err, sizeof(err));
 		printf("fetch rc=%d %s\n", rc, err);
 	} else if (!strcmp(cmd, "hl") && it && argc >= 8) {
-		rk_highlights h;
-		hl_load(&st, it->id, &h);
-		rk_highlight* x = hl_add(&h);
+		rk_highlights h = { 0 };
+		rk_highlight* x = hl_new(&h);
 		snprintf(x->start_sel, sizeof(x->start_sel), "%s", argv[4]);
 		snprintf(x->end_sel, sizeof(x->end_sel), "%s", argv[4]);
 		x->start_off = atoi(argv[5]);
 		x->end_off   = atoi(argv[6]);
 		snprintf(x->color, sizeof(x->color), "%s", argv[7]);
-		x->text  = strdup("cli highlight");
-		x->dirty = true;
-		hl_save(&st, it->id, &h);
+		x->text = strdup("cli highlight");
+		hl_put(&st, it->id, x, NULL);
 		hl_free(&h);
 	} else if (!strcmp(cmd, "hls") && it) {
 		rk_highlights h;
 		hl_load(&st, it->id, &h);
 		for (size_t i = 0; i < h.n; i++)
-			printf("%s %s %d-%d %s%s%s\n", h.v[i].id, h.v[i].start_sel, h.v[i].start_off, h.v[i].end_off, h.v[i].color,
+			printf("%s %s %d-%d %s%s%s\n", h.v[i].id[0] ? h.v[i].id : h.v[i].key, h.v[i].start_sel, h.v[i].start_off, h.v[i].end_off, h.v[i].color,
 			       h.v[i].dirty ? " dirty" : "", h.v[i].deleted ? " deleted" : "");
 		hl_free(&h);
-	} else if (!strcmp(cmd, "hldel") && it && argc >= 5) {
+	} else if (((!strcmp(cmd, "hldel") && argc >= 5) || (!strcmp(cmd, "hledit") && argc >= 6)) && it) {
 		rk_highlights h;
 		hl_load(&st, it->id, &h);
 		for (size_t i = 0; i < h.n; i++)
-			if (!strcmp(h.v[i].id, argv[4])) h.v[i].deleted = true;
-		hl_save(&st, it->id, &h);
+			if (!strcmp(h.v[i].id, argv[4]) || !strcmp(h.v[i].key, argv[4])) {
+				if (cmd[2] == 'd') h.v[i].deleted = true;
+				else snprintf(h.v[i].color, sizeof(h.v[i].color), "%s", argv[5]);
+				hl_put(&st, it->id, &h.v[i], NULL);
+			}
 		hl_free(&h);
 	} else if (!strcmp(cmd, "save") && argc >= 4) {
 		api_ctx a;
@@ -147,7 +153,7 @@ int main(int argc, char** argv)
 		fprintf(stderr, "unknown command or id\n");
 		rc = 2;
 	}
-	store_save(&st);
+	if (!is_hl) store_save(&st);
 	store_close(&st);
 	store_unlock(lock);
 	return rc < 0 ? 1 : rc;

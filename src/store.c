@@ -101,8 +101,10 @@ void store_delete_files(rk_store* s, rk_item* it)
 	unlink(p);
 	store_image_dir(s, it->id, p, sizeof(p));
 	rm_tree(p);
-	it->downloaded = false;
-	it->bytes      = 0;
+	it->downloaded  = false;
+	it->images_done = false;
+	it->image_tries = 0;
+	it->bytes       = 0;
 }
 
 void store_remove(rk_store* s, const char* id)
@@ -118,6 +120,39 @@ void store_remove(rk_store* s, const char* id)
 		s->count--;
 		return;
 	}
+}
+
+bool store_remove_sent(rk_store* s, const char* id)
+{
+	/* locked, so a highlight the reader is saving right now is either seen or written afterwards */
+	int  lock    = hl_lock(s);
+	bool pending = hl_any_pending(s, id);
+	if (!pending) store_remove(s, id);
+	hl_unlock(lock);
+	return !pending;
+}
+
+void store_reset(rk_store* s)
+{
+	while (s->count) {
+		char id[64];
+		snprintf(id, sizeof(id), "%s", s->items[s->count - 1].id);
+		store_remove(s, id);
+	}
+	free(s->last_sync);
+	free(s->server_version);
+	s->last_sync = s->server_version = NULL;
+	s->sync_since[0] = s->rule_key[0] = s->owner_server[0] = s->owner_account[0] = '\0';
+	s->full_sync_at = s->last_sync_at = s->shuffle_seed = 0;
+	s->shuffle_day = s->incremental = 0;
+	s->server_oauth = false;
+}
+
+int store_unsent(const rk_store* s)
+{
+	int n = 0;
+	for (size_t i = 0; i < s->count; i++) n += item_pending(&s->items[i]) || hl_any_pending(s, s->items[i].id);
+	return n;
 }
 
 static size_t du(const char* path)
@@ -277,6 +312,8 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 	s->shuffle_day  = (int) json_num(root, "shuffle_day", 0);
 	snprintf(s->sync_since, sizeof(s->sync_since), "%s", json_str(root, "sync_since", ""));
 	snprintf(s->rule_key, sizeof(s->rule_key), "%s", json_str(root, "rule_key", ""));
+	snprintf(s->owner_server, sizeof(s->owner_server), "%s", json_str(root, "owner_server", ""));
+	snprintf(s->owner_account, sizeof(s->owner_account), "%s", json_str(root, "owner_account", ""));
 	s->full_sync_at = (long) json_num(root, "full_sync_at", 0);
 	s->last_sync_at = (long) json_num(root, "last_sync_at", 0);
 	s->incremental  = (int) json_num(root, "incremental", 0);
@@ -299,11 +336,15 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 		it->pos              = json_num(j, "pos", 0);
 		it->dirty            = json_bool(j, "dirty", false);
 		it->want_archive     = json_bool(j, "want_archive", false);
+		it->archive_sent     = json_bool(j, "archive_sent", false);
 		it->want_mark        = json_bool(j, "want_mark", false);
 		it->mark_value       = json_bool(j, "mark_value", false);
 		it->changed_at       = (time_t) json_num(j, "changed_at", 0);
 		it->downloaded       = json_bool(j, "downloaded", false);
 		it->downloaded_words = (int) json_num(j, "downloaded_words", it->word_count);
+		it->dl_failed        = json_bool(j, "dl_failed", false);
+		it->images_done      = json_bool(j, "images_done", false); /* older libraries: check once */
+		it->image_tries      = (int) json_num(j, "image_tries", 0);
 		it->pinned           = json_bool(j, "pinned", false);
 		it->excluded         = json_bool(j, "excluded", false);
 		it->in_rule          = json_bool(j, "in_rule", true);
@@ -338,6 +379,10 @@ int store_save(rk_store* s)
 	sb_json_str(&b, s->sync_since);
 	sb_puts(&b, ",\"rule_key\":");
 	sb_json_str(&b, s->rule_key);
+	sb_puts(&b, ",\"owner_server\":");
+	sb_json_str(&b, s->owner_server);
+	sb_puts(&b, ",\"owner_account\":");
+	sb_json_str(&b, s->owner_account);
 	sb_printf(&b, ",\"full_sync_at\":%ld,\"last_sync_at\":%ld,\"incremental\":%d,\"items\":[\n", s->full_sync_at,
 	          s->last_sync_at, s->incremental);
 	for (size_t i = 0; i < s->count; i++) {
@@ -362,7 +407,8 @@ int store_save(rk_store* s)
 		sb_printf(&b, ",\"changed_at\":%ld,\"downloaded\":%s,\"downloaded_words\":%d,\"pinned\":%s,\"excluded\":%s,\"in_rule\":%s,\"bytes\":%zu",
 		          (long) it->changed_at, JB(it->downloaded), it->downloaded_words, JB(it->pinned), JB(it->excluded),
 		          JB(it->in_rule), it->bytes);
-		sb_printf(&b, ",\"in_collection\":%s", JB(it->in_collection));
+		sb_printf(&b, ",\"in_collection\":%s,\"archive_sent\":%s,\"dl_failed\":%s,\"images_done\":%s,\"image_tries\":%d",
+		          JB(it->in_collection), JB(it->archive_sent), JB(it->dl_failed), JB(it->images_done), it->image_tries);
 		sb_puts(&b, ",\"add_labels\":"); sb_json_str(&b, it->add_labels ? it->add_labels : "");
 		sb_puts(&b, ",\"del_labels\":"); sb_json_str(&b, it->del_labels ? it->del_labels : "");
 		sb_putc(&b, '}');
@@ -407,6 +453,7 @@ void store_mark_archive(rk_store* s, rk_item* it)
 {
 	(void) s;
 	it->want_archive = true;
+	it->archive_sent = false;
 	it->changed_at   = time(NULL);
 }
 
@@ -503,6 +550,107 @@ rk_highlight* hl_add(rk_highlights* h)
 	return x;
 }
 
+rk_highlight* hl_find(rk_highlights* h, const char* key)
+{
+	for (size_t i = 0; i < h->n; i++)
+		if (!strcmp(h->v[i].key, key)) return &h->v[i];
+	return NULL;
+}
+
+rk_highlight* hl_new(rk_highlights* h)
+{
+	rk_highlight* x = hl_add(h);
+	unsigned      r[2] = { 0, 0 };
+	static unsigned seq;
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd < 0 || read(fd, r, sizeof(r)) != (ssize_t) sizeof(r)) { r[0] = (unsigned) getpid(); r[1] = ++seq; }
+	if (fd >= 0) close(fd);
+	snprintf(x->key, sizeof(x->key), "k%lx-%08x%08x", (long) x->created, r[0], r[1]);
+	return x;
+}
+
+/* Files written before highlights had keys: derive one that comes out the same on every load */
+static void hl_old_key(rk_highlight* h)
+{
+	if (h->id[0]) { snprintf(h->key, sizeof(h->key), "%s", h->id); return; }
+	char s[700];
+	snprintf(s, sizeof(s), "%s|%d|%s|%d|%ld", h->start_sel, h->start_off, h->end_sel, h->end_off, (long) h->created);
+	unsigned long long x = 1469598103934665603ULL;
+	for (const char* p = s; *p; p++) x = (x ^ (unsigned char) *p) * 1099511628211ULL;
+	snprintf(h->key, sizeof(h->key), "o%016llx", x);
+}
+
+int hl_lock(const rk_store* s)
+{
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/hl/.lock", s->dir);
+	int fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0) return -1; /* can't lock: carry on, as store_lock does */
+	while (flock(fd, LOCK_EX) && errno == EINTR) {}
+	return fd;
+}
+
+void hl_unlock(int lock)
+{
+	if (lock >= 0) close(lock);
+}
+
+static void hl_dup(rk_highlight* d, const rk_highlight* s)
+{
+	*d      = *s;
+	d->text = strdup(s->text ? s->text : "");
+	d->note = s->note ? strdup(s->note) : NULL;
+}
+
+int hl_put(const rk_store* s, const char* id, const rk_highlight* h, rk_highlights* now)
+{
+	rk_highlights hs;
+	int           lock = hl_lock(s);
+	hl_load(s, id, &hs);
+	rk_highlight* d = hl_find(&hs, h->key);
+	if (d) {
+		snprintf(d->color, sizeof(d->color), "%s", h->color);
+		char* note = h->note ? strdup(h->note) : NULL;
+		free(d->note);
+		d->note    = note;
+		d->dirty   = true;
+		d->deleted = h->deleted;
+	} else if (!h->deleted) {
+		d = hl_add(&hs);
+		hl_dup(d, h);
+		d->dirty = true;
+	}
+	int rc = hl_save(s, id, &hs);
+	hl_unlock(lock);
+	if (now) *now = hs;
+	else hl_free(&hs);
+	return rc;
+}
+
+int hl_settle(const rk_store* s, const char* id, const rk_highlight* sent)
+{
+	rk_highlights hs;
+	int           lock = hl_lock(s), rc = 0;
+	hl_load(s, id, &hs);
+	rk_highlight* d = hl_find(&hs, sent->key);
+	if (d) {
+		if (sent->deleted) {
+			free(d->text);
+			free(d->note);
+			memmove(d, d + 1, (hs.n - (size_t) (d - hs.v) - 1) * sizeof(*d));
+			hs.n--;
+		} else {
+			snprintf(d->id, sizeof(d->id), "%s", sent->id);
+			/* changed again while it was on its way: that change still has to go */
+			if (!strcmp(d->color, sent->color) && !strcmp(d->note ? d->note : "", sent->note ? sent->note : "")) d->dirty = false;
+		}
+		rc = hl_save(s, id, &hs);
+	}
+	hl_unlock(lock);
+	hl_free(&hs);
+	return rc;
+}
+
 void hl_free(rk_highlights* h)
 {
 	for (size_t i = 0; i < h->n; i++) {
@@ -536,6 +684,8 @@ int hl_load(const rk_store* s, const char* id, rk_highlights* out)
 		h->dirty   = json_bool(j, "dirty", false);
 		h->deleted = json_bool(j, "deleted", false);
 		h->created = (time_t) json_num(j, "created", 0);
+		snprintf(h->key, sizeof(h->key), "%s", json_str(j, "key", ""));
+		if (!h->key[0]) hl_old_key(h);
 	}
 	json_free(root);
 	return 0;
@@ -549,7 +699,8 @@ int hl_save(const rk_store* s, const char* id, const rk_highlights* h)
 	for (size_t i = 0; i < h->n; i++) {
 		const rk_highlight* x = &h->v[i];
 		sb_puts(&b, i ? ",\n{" : "\n{");
-		sb_puts(&b, "\"id\":"); sb_json_str(&b, x->id);
+		sb_puts(&b, "\"key\":"); sb_json_str(&b, x->key);
+		sb_puts(&b, ",\"id\":"); sb_json_str(&b, x->id);
 		sb_puts(&b, ",\"start_selector\":"); sb_json_str(&b, x->start_sel);
 		sb_printf(&b, ",\"start_offset\":%d", x->start_off);
 		sb_puts(&b, ",\"end_selector\":"); sb_json_str(&b, x->end_sel);

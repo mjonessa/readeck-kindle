@@ -2,6 +2,7 @@
 
 #include "json.h"
 
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -36,9 +37,72 @@ void http_resp_free(http_resp* r)
 	r->body_len = 0;
 }
 
-int http_request(const http_ctx* ctx, const char* method, const char* url, const char* json_body,
-                 const char* out_path, http_resp* resp)
+/* ---- origins: who may see the token ---- */
+
+typedef struct {
+	bool https;
+	char host[256];
+	int  port;
+} origin;
+
+/* Strict on purpose: anything curl might read differently than we do (user@host, backslashes,
+ * escapes) isn't an origin, so the token stays home. */
+static bool parse_origin(const char* url, bool allow_user, origin* o)
 {
+	if (!strncasecmp(url, "https://", 8)) { o->https = true; url += 8; }
+	else if (!strncasecmp(url, "http://", 7)) { o->https = false; url += 7; }
+	else return false;
+	size_t n = strcspn(url, "/?#");
+	if (allow_user) /* the server address itself may carry a proxy's user:password@ */
+		for (size_t i = n; i > 0; i--)
+			if (url[i - 1] == '@') { url += i; n -= i; break; }
+	for (size_t i = 0; i < n; i++)
+		if ((unsigned char) url[i] <= ' ' || strchr("\\@%{}", url[i])) return false;
+	size_t h = 0;
+	if (n && url[0] == '[') { /* IPv6 */
+		while (h < n && url[h] != ']') h++;
+		if (h++ == n) return false;
+	} else {
+		while (h < n && url[h] != ':') h++;
+	}
+	if (!h || h >= sizeof(o->host)) return false;
+	for (size_t i = 0; i < h; i++) o->host[i] = (char) tolower((unsigned char) url[i]);
+	o->host[h] = '\0';
+	o->port    = o->https ? 443 : 80;
+	if (h == n) return true;
+	if (url[h] != ':') return false;
+	if (h + 1 == n) return true; /* "host:" */
+	int port = 0;
+	for (size_t i = h + 1; i < n; i++) {
+		if (url[i] < '0' || url[i] > '9' || port > 65535) return false;
+		port = port * 10 + (url[i] - '0');
+	}
+	o->port = port;
+	return true;
+}
+
+bool http_same_origin(const char* server, const char* url)
+{
+	origin a, b;
+	return parse_origin(server, true, &a) && parse_origin(url, false, &b) && a.https == b.https && a.port == b.port &&
+	       !strcmp(a.host, b.host);
+}
+
+/* http://host -> https://host, both on their standard ports: a proxy insisting on TLS */
+static bool tls_upgrade(const char* from, const char* to)
+{
+	origin a, b;
+	return parse_origin(from, true, &a) && parse_origin(to, false, &b) && !a.https && a.port == 80 && b.https &&
+	       b.port == 443 && !strcmp(a.host, b.host);
+}
+
+/* One curl run. With a token, curl doesn't follow redirects itself (older versions pass our
+ * Authorization header on to any host): redirect gets the next address instead. */
+static int request_once(const http_ctx* ctx, const char* method, const char* url, const char* json_body,
+                        const char* out_path, http_resp* resp, char* redirect, size_t rn)
+{
+	redirect[0] = '\0';
+	bool follow = !(ctx->token && *ctx->token);
 	memset(resp, 0, sizeof(*resp));
 
 	char body_path[1024] = "";
@@ -62,7 +126,7 @@ int http_request(const http_ctx* ctx, const char* method, const char* url, const
 	cfg_line(&cfg, "url", url);
 	cfg_line(&cfg, "request", method);
 	cfg_line(&cfg, "output", dest_tmp);
-	cfg_line(&cfg, "write-out", "%{http_code}");
+	cfg_line(&cfg, "write-out", "%{http_code} %{redirect_url}");
 	cfg_line(&cfg, "dump-header", hdr_path);
 	cfg_line(&cfg, "header", "Accept: application/json, text/html");
 	if (ctx->token && *ctx->token) {
@@ -100,7 +164,9 @@ int http_request(const http_ctx* ctx, const char* method, const char* url, const
 		close(in_pipe[1]);
 		close(out_pipe[0]);
 		const char* curl = ctx->curl_path ? ctx->curl_path : "curl";
-		execlp(curl, curl, "-sS", "-L", "-K", "-", (char*) NULL);
+		/* -g: brackets and braces in an address are just characters */
+		if (follow) execlp(curl, curl, "-sS", "-g", "-L", "-K", "-", (char*) NULL);
+		else execlp(curl, curl, "-sS", "-g", "-K", "-", (char*) NULL);
 		_exit(127);
 	}
 	close(in_pipe[0]);
@@ -111,7 +177,7 @@ int http_request(const http_ctx* ctx, const char* method, const char* url, const
 	close(in_pipe[1]);
 	sb_free(&cfg);
 
-	char    code[16] = { 0 };
+	char    code[4096] = { 0 };
 	ssize_t n        = 0, r;
 	while ((r = read(out_pipe[0], code + n, sizeof(code) - 1 - (size_t) n)) > 0) n += r;
 	close(out_pipe[0]);
@@ -120,6 +186,10 @@ int http_request(const http_ctx* ctx, const char* method, const char* url, const
 	if (*body_path) unlink(body_path);
 
 	resp->status    = atoi(code);
+	const char* next = strchr(code, ' ');
+	if (!follow && next && next[1] && strlen(next + 1) < rn && (size_t) n < sizeof(code) - 1 && resp->status >= 300 &&
+	    resp->status < 400)
+		snprintf(redirect, rn, "%s", next + 1);
 	resp->curl_exit = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 	char* hdrs      = read_file(hdr_path, NULL);
 	unlink(hdr_path);
@@ -163,12 +233,51 @@ int http_request(const http_ctx* ctx, const char* method, const char* url, const
 	return 0;
 }
 
+int http_request(const http_ctx* ctx, const char* method, const char* url, const char* json_body,
+                 const char* out_path, http_resp* resp)
+{
+	http_ctx c = *ctx;
+	char     at[4096], next[4096];
+	snprintf(at, sizeof(at), "%s", url);
+	for (int hop = 0;; hop++) {
+		int rc = request_once(&c, method, at, json_body, out_path, resp, next, sizeof(next));
+		if (rc || !next[0] || hop >= 5) return rc;
+		if (strncasecmp(next, "http://", 7) && strncasecmp(next, "https://", 8)) return rc;
+		bool home = http_same_origin(at, next) || tls_upgrade(at, next);
+		if (!home && strcmp(method, "GET")) return rc; /* never hand a change to another server */
+		if (!home) c.token = NULL;
+		if (resp->status == 303) { method = "GET"; json_body = NULL; }
+		http_resp_free(resp);
+		snprintf(at, sizeof(at), "%s", next);
+	}
+}
+
+bool http_unreachable(const http_resp* r)
+{
+	switch (r->curl_exit) {
+	case 5:   /* proxy name */
+	case 6:   /* DNS */
+	case 7:   /* connect */
+	case 35:  /* TLS and certificates: the same for every request */
+	case 51:
+	case 58:
+	case 60:
+	case 77:
+	case 127: /* no curl */
+	case -1: return true;
+	default: return false;
+	}
+}
+
 const char* http_error_text(const http_resp* r)
 {
 	switch (r->curl_exit) {
 	case 6: return "the server name couldn't be found (DNS)";
 	case 7: return "the server refused the connection or is down";
 	case 28: return "the server didn't answer in time";
+	case 18:
+	case 52:
+	case 56: return "the server dropped the connection";
 	case 35:
 	case 51:
 	case 58:

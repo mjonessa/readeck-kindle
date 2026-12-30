@@ -190,17 +190,33 @@ int api_download(api_ctx* a, const char* url, const char* out)
 {
 	http_resp r;
 	char      full[1400];
+	http_ctx  h = a->http;
 	if (url[0] == '/') snprintf(full, sizeof(full), "%s%s", a->cfg->server, url);
-	else snprintf(full, sizeof(full), "%s", url);
-	int rc = http_request(&a->http, "GET", full, NULL, out, &r);
+	else {
+		snprintf(full, sizeof(full), "%s", url);
+		if (!http_same_origin(a->cfg->server, full)) h.token = NULL; /* someone else's website */
+	}
+	int rc = http_request(&h, "GET", full, NULL, out, &r);
 	int st = rc ? 0 : r.status;
 	http_resp_free(&r);
+	a->last = r;
 	return st;
 }
 
 jval* api_info(api_ctx* a) { return call_json(a, "GET", "/api/info", NULL, 200, NULL); }
 
 int api_profile(api_ctx* a) { return call(a, "GET", "/api/profile", NULL, NULL, NULL, NULL); }
+
+int api_account(api_ctx* a, char* account, size_t n)
+{
+	char* txt = NULL;
+	int   st  = call(a, "GET", "/api/profile", NULL, NULL, &txt, NULL);
+	jval* v   = st == 200 ? json_parse(txt) : NULL;
+	free(txt);
+	snprintf(account, n, "%s", json_str(json_get(v, "user"), "username", ""));
+	json_free(v);
+	return st;
+}
 
 jval* api_annotations(api_ctx* a, const char* id)
 {

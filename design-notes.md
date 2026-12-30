@@ -16,11 +16,15 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 - The device's curl does the HTTP, with its config on stdin: the token never appears in the process list. TLS and CA handling stay out of our binary.
 - Each request writes to `<dest>.part` and renames it on success, so a failed download never replaces a good article. On Linux, curl gets `PR_SET_PDEATHSIG`: if we're killed mid-download, curl dies too instead of finishing into a file nobody owns. A sync also deletes leftover `*.part` files when it starts.
 - Captured headers: `Total-Count` (paging) and `Bookmark-Id` (saving a link). Curl exit codes become plain-language errors.
+- **The token goes only to the server's own origin** (scheme, host and port, parsed; an address that doesn't parse cleanly never matches). Requests with the token don't use curl's `-L`: `http_request` follows up to 5 redirects itself and drops the token when one leaves the origin. The exception is http on port 80 redirecting to https on 443 on the same host. Only GETs are followed to another origin.
+- `http_unreachable()` separates "the server can't be reached" from "this one request died" (timeout, dropped connection).
 
 ## Library and locking
 - `data/library.json` holds metadata and local state; articles are in `data/articles/<id>.html`, images in `data/img/<id>/`, highlights in `data/hl/<id>.json`.
 - Saves are atomic (temp file, fsync, rename) and keep the previous copy as `library.json.bak`. An unreadable library (cut short by a hard restart) is set aside as `.bad` and the backup is loaded.
 - **One writer at a time**: `store_lock()` takes `flock` on `data/.lock`. The app holds it for its whole run. `rk-cli` (KUAL "Sync in background", the background-sync helper) takes it for each command: `sync` skips if it can't (`rc=-3 busy`), other commands wait up to 30 s. The app waits for a running `rk-cli` sync at startup (up to 10 min, with a message) rather than load a library that's about to be replaced. The app's own background sync is a forked child, so it shares the app's lock.
+- **Highlight files have their own short lock**, `data/hl/.lock`, because the reader and the sync child both write them. Each highlight has a local `key`, and every change is applied to the file on disk by key (`hl_put`, `hl_settle`) instead of writing back a copy held in memory. Files from older versions get keys when they're read. The reader reloads its copy when a background sync ends.
+- **Owner**: `library.json` records the server and account it belongs to (`owner_server`, `owner_account`). Before anything is pushed or pulled, `check_library` compares them. If only the address or the name changed, it asks the server for up to 50 of our article ids: if they're there, it's the same Readeck and the library is kept. Otherwise the library is reset and pulled in full, unless it has unsent changes: then the sync refuses (`rc=-2`) until the switch is confirmed on the Server screen. Libraries from older versions are adopted the same way.
 
 ## Sync
 1. push: progress, archive, favourite, labels, highlights;
@@ -30,9 +34,13 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
    - full pull of all unarchived metadata when there's no `since`, the server lacks the route (404/405 → remembered), or the last full pull is over 7 days old;
 4. rule: keep = rule pick (from the collection's members if one is set) ∪ pinned ∪ in progress ∪ pending changes, minus anything excluded by hand;
 5. fetch: HTML, images and annotations.
+   - A dropped connection fails only that article. After 3 in a row the sync asks `/api/info` whether the server is still there and stops if it isn't; after 10 in one sync the rest wait for the next. Articles that failed last time go last.
+   - Missing images are counted per article (`images_done`, `image_tries`) and retried for 10 syncs, or 3 if every one was a 4xx.
 
 - Local changes win over older server values.
-- Sync on open runs only if the last sync is older than `sync_open_after_min` (default 60).
+- A highlight is saved as sent as soon as Readeck accepts it, so a sync that dies later doesn't send it twice. An archived article with an unsent highlight is archived in Readeck but kept here (`archive_sent`) until the highlight goes. A bookmark deleted in Readeck is still dropped, with its highlights.
+- Sync on open runs only if the last sync is older than `sync_open_after_min` (default 60). Sync on wake (`app_sync_auto`) uses the same rule, after the page is redrawn. When it can't reach the server it leaves a status note, no banner, and the next try on wake waits for `sync_open_after_min` or 15 minutes, whichever is longer.
+- Re-download (`sync_fetch_one` with `refresh`) replaces the article only once the new copy has arrived, and removes images it no longer uses.
 - **In the app**, a full sync runs in a forked child with a copy of the library. The child saves `library.sync.json` and reports progress down a pipe. The parent then loads that, re-applies whatever the reader changed meanwhile (compared against a snapshot taken at fork), and swaps it in.
 
 ## Typesetting
@@ -87,6 +95,11 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
   - a broken `library.json`;
   - the library lock;
   - a sync killed halfway;
+  - the token staying on the server's origin, redirects included;
+  - an article whose connection drops, and images that fail and come back;
+  - highlights made during a sync, and ones Readeck refuses;
+  - another server or account, and the same one at a new address;
+  - re-downloading, with the server up and down;
   - saving links and searching;
   - the updater and undo scripts;
   - the boot-job script.

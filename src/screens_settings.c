@@ -463,14 +463,19 @@ void dv_action(const hit* h)
 	case A_DV_BACK: app_set_screen(SCR_SYNC_SETTINGS); return;
 	case A_DV_SERVER: server_open(); app_set_screen(SCR_SERVER); return;
 	case A_DV_CLEAR_IMG:
+		if (app_syncing()) { snprintf(dv_msg, sizeof(dv_msg), "A sync is running \xE2\x80\x94 try again when it finishes."); break; }
 		for (size_t i = 0; i < A.st.count; i++) {
 			char p[1200], cmd[1300];
 			store_image_dir(&A.st, A.st.items[i].id, p, sizeof(p));
 			snprintf(cmd, sizeof(cmd), "rm -rf '%s'", p);
 			if (system(cmd)) {}
+			A.st.items[i].images_done = false; /* so they come back once downloads are on again */
+			A.st.items[i].image_tries = 0;
+			if (A.st.items[i].downloaded) store_measure(&A.st, &A.st.items[i]);
 		}
+		store_save(&A.st);
 		A.cfg.download_images = false;
-		snprintf(dv_msg, sizeof(dv_msg), "Images cleared. Image downloads are now off (Sync settings turns them back on).");
+		snprintf(dv_msg, sizeof(dv_msg), "Images cleared. Image downloads are now off; switch them back on in Sync settings and the next sync fetches them again.");
 		break;
 	case A_DV_CLEAR_ALL:
 		if (app_syncing()) { snprintf(dv_msg, sizeof(dv_msg), "A sync is running \xE2\x80\x94 try again when it finishes."); break; }
@@ -642,7 +647,20 @@ void server_draw(void)
 		field(x, y, w, "API token (Readeck \xE2\x86\x92 Profile \xE2\x86\x92 API tokens)", A.srv_token, A.srv_focus == 1 && kb, A.srv_focus != 1, A_SV_FOCUS, 1);
 		y += S(82);
 	}
-	if (A.srv_stage == 1) {
+	if (A.srv_stage == 3) {
+		int  ph = S(190);
+		char line[900];
+		gfx_frame(x, y, w, ph, S(2), 0x00);
+		gfx_text(x + S(16), y + S(14), w - S(32), "Switch and lose unsent changes?", TX_BOLD, S(17), AL_LEFT);
+		snprintf(line, sizeof(line), "%d article%s on this Kindle still %s changes that haven't gone to %s. Switching removes them, along with that library.",
+		         A.srv_unsent, A.srv_unsent == 1 ? "" : "s", A.srv_unsent == 1 ? "has" : "have",
+		         A.st.owner_server[0] ? A.st.owner_server : "your old account");
+		gfx_text_box(x + S(16), y + S(44), w - S(32), S(80), line, 0, S(14), false, false);
+		int bw = (w - S(40)) / 2;
+		ui_button(x + S(16), y + S(128), bw, S(48), "Keep the old server", BTN_PRIMARY, S(15), A_SV_STAY, 0);
+		ui_button(x + S(24) + bw, y + S(128), bw, S(48), "Switch and lose them", BTN_THIN, S(15), A_SV_SWITCH, 0);
+		y += ph + S(10);
+	} else if (A.srv_stage == 1) {
 		int ph = S(176);
 		gfx_frame(x, y, w, ph, S(2), 0x00);
 		ui_qr(A.flow.verify_uri_complete, x + S(16), y + S(16), ph - S(32));
@@ -668,7 +686,7 @@ void server_draw(void)
 	                  : A.srv_use_token ? "The token is stored on this Kindle only (data/token, readable by root)."
 	                                    : "No password needed: you approve this Kindle in Readeck, on your phone or computer.";
 	gfx_text_box(x, y, w, S(60), msg, TX_ITALIC, S(14), false, false);
-	if (A.cfg.token[0] && A.srv_stage != 1) ui_button(x + w - S(150), y + S(40), S(150), S(44), "Sign out", BTN_THIN, S(14), A_SV_SIGNOUT, 0);
+	if (A.cfg.token[0] && A.srv_stage != 1 && A.srv_stage != 3) ui_button(x + w - S(150), y + S(40), S(150), S(44), "Sign out", BTN_THIN, S(14), A_SV_SIGNOUT, 0);
 
 	int kbh = kb ? S(250) : 0;
 	int ty  = G.H - kbh - S(36);
@@ -681,8 +699,35 @@ void server_draw(void)
 	if (kb) keyboard_draw(G.H - kbh, kbh);
 }
 
-static void server_done(const char* token)
+/* Signed in. If that's another server or account, the library here isn't its library: empty it, but
+ * ask first when that would lose changes that were never sent. */
+static void server_done(const char* token, bool confirmed)
 {
+	if (!A.st.owner_server[0] && A.st.count) snprintf(A.st.owner_server, sizeof(A.st.owner_server), "%s", A.cfg.server);
+	rk_config to = A.cfg;
+	snprintf(to.token, sizeof(to.token), "%s", token);
+	snprintf(to.server, sizeof(to.server), "%s", A.srv_server);
+	config_normalise_server(to.server);
+	/* can't tell (-1): go on, the sync checks again and refuses rather than lose anything */
+	if (confirmed || sync_check_library(&to, &A.st, A.tmp) == 1) {
+		A.srv_unsent = confirmed ? 0 : store_unsent(&A.st);
+		if (A.srv_unsent) {
+			if (token != A.srv_new_token) snprintf(A.srv_new_token, sizeof(A.srv_new_token), "%s", token);
+			A.srv_stage  = 3;
+			A.srv_msg[0] = '\0';
+			app_redraw(true);
+			return;
+		}
+		app_status("Switching server\xE2\x80\xA6");
+		store_reset(&A.st);
+		store_save(&A.st);
+		A.item = NULL;
+		A.rid[0] = A.item_id[0] = '\0';
+		A.lib_filter = 0;
+		A.lib_page   = 0;
+		/* a collection is known by its id on the old server */
+		A.cfg.rule_collection[0] = A.cfg.rule_collection_name[0] = '\0';
+	}
 	snprintf(A.cfg.token, sizeof(A.cfg.token), "%s", token);
 	snprintf(A.cfg.server, sizeof(A.cfg.server), "%s", A.srv_server);
 	config_normalise_server(A.cfg.server);
@@ -703,6 +748,8 @@ static void connect(void)
 		snprintf(A.srv_msg, sizeof(A.srv_msg), "Type your Readeck address first, e.g. https://readeck.example.com");
 		return;
 	}
+	if (A.srv_stage == 3) A.srv_stage = 0; /* a new address from the phone while we were asking */
+	if (app_syncing()) { snprintf(A.srv_msg, sizeof(A.srv_msg), "A sync is running. Try again when it finishes."); return; }
 	app_status("Contacting your server\xE2\x80\xA6");
 	bool on = false;
 	if (!dev_wifi_ensure(30, &on, app_status)) { snprintf(A.srv_msg, sizeof(A.srv_msg), "Wi-Fi didn't connect."); return; }
@@ -713,7 +760,7 @@ static void connect(void)
 		snprintf(tmp.token, sizeof(tmp.token), "%s", A.srv_token);
 		api_init(&a, &tmp, A.tmp);
 		int st = api_profile(&a);
-		if (st == 200) { server_done(A.srv_token); return; }
+		if (st == 200) { server_done(A.srv_token, false); return; }
 		if (!st) snprintf(A.srv_msg, sizeof(A.srv_msg), "Couldn't reach %s: %s.", A.srv_server, http_error_text(&a.last));
 		else if (st == 401 || st == 403) snprintf(A.srv_msg, sizeof(A.srv_msg), "Readeck didn't accept that token.");
 		else snprintf(A.srv_msg, sizeof(A.srv_msg), "Unexpected answer (HTTP %d). Is that the Readeck address?", st);
@@ -742,7 +789,7 @@ void server_tick(void)
 	char tok[512] = "";
 	int  r        = oauth_poll(&a, A.srv_server, &A.flow, tok, sizeof(tok), A.srv_msg, sizeof(A.srv_msg));
 	A.next_poll   = time(NULL) + A.flow.interval;
-	if (r == 1) { server_done(tok); return; }
+	if (r == 1) { server_done(tok, false); return; }
 	if (r < 0) { A.srv_stage = 0; app_redraw(false); }
 }
 
@@ -771,6 +818,13 @@ void server_action(const hit* h)
 	case A_SV_TOGGLE_TOKEN: A.srv_use_token = !A.srv_use_token; A.srv_focus = A.srv_use_token ? 1 : 0; A.srv_msg[0] = 0; break;
 	case A_SV_CONNECT: connect(); break;
 	case A_SV_CANCEL: A.srv_stage = 0; A.srv_msg[0] = 0; break;
+	case A_SV_SWITCH: server_done(A.srv_new_token, true); return;
+	case A_SV_STAY:
+		A.srv_new_token[0] = '\0';
+		A.srv_stage        = 0;
+		snprintf(A.srv_server, sizeof(A.srv_server), "%s", A.cfg.server);
+		snprintf(A.srv_msg, sizeof(A.srv_msg), "Nothing changed. Sync to send your changes, then switch.");
+		break;
 	case A_SV_SIGNOUT:
 		A.cfg.token[0] = '\0';
 		app_save_settings();

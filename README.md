@@ -21,11 +21,14 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - articles you've started;
   - anything with changes that haven't been sent yet.
 - **Removing an article** from the Kindle by hand keeps it off: sync won't bring it back.
-- **Two-way sync**: reading progress, read/archived, favourites, labels, and highlights (Readeck annotations, with colours and notes).
+- **Two-way sync**: reading progress, read/archived, favourites, labels, and highlights (Readeck annotations, with colours and notes). If Readeck refuses a highlight, the article stays on the Kindle, even once archived, until the highlight is sent or you remove it.
 - **Offline**: changes are queued and sent at the next sync. A change made on the Kindle wins over the older server value.
 - **One bad article doesn't fail the sync**: if Readeck (or a proxy in front of it) won't send an article, the library's status line says "· N not downloaded" and it's retried next sync. See [Troubleshooting](#troubleshooting).
-- **Images** are downloaded with the text (optional).
-- **Updated articles**: if Readeck re-extracts an article, it gets an "updated in Readeck" badge and can be re-downloaded without losing your place.
+- **A dropped connection doesn't fail the sync either**: the other articles still download, and the one that failed is retried next sync. The sync only stops if the server really can't be reached.
+- **On wake**: if the last sync is older than the "Sync on open" time, Readeck syncs in the background when the Kindle wakes. If there's no connection it just says "offline" in the library's status line, and waits at least 15 minutes before it tries on a wake again.
+- **Images** are downloaded with the text (optional). Ones that fail are retried at later syncs ("images missing in N" in the status line), and Readeck stops trying after 10 syncs, or 3 if the server says they don't exist. Re-downloading the article tries again.
+- **Changing server or account** starts a fresh library. If some changes haven't been sent yet, Readeck asks first: keep the old server, or switch and lose them. Signing in again to the same account keeps everything, and so does a new address for the same Readeck.
+- **Updated articles**: if Readeck re-extracts an article, it gets an "updated in Readeck" badge and can be re-downloaded without losing your place. The old copy stays until the new one has arrived.
 
 ### Reading
 - **Own typesetter**, which handles:
@@ -166,6 +169,9 @@ On a **Kindle Oasis 3 (2019), FW 5.17.1**:
 
 Not tried on a real Kindle yet:
 
+- sync on wake, with Wi-Fi reconnecting and with Wi-Fi off;
+- the warning when you change server with unsent changes;
+- images that redirect to another address, with the Kindle's own curl;
 - background sync while the Kindle sleeps (`rtcWakeup`), which is experimental, and the boot job across an actual reboot;
 - the in-app download path with the checksum (needs a release that has `readeck-kindle.sha256`);
 - Search and Save a link in Browse (tested against a real Readeck, not from the Kindle);
@@ -178,6 +184,7 @@ If something misbehaves, check `/tmp/readeck-kindle.log` (or KUAL → Readeck �
 
 ## Troubleshooting
 
+- **"unsent changes in N articles for …"**: Readeck now points at another server or account, for example after editing `config.ini`, and won't sync until you choose. Go back to the old server to send the changes, or sign in to the new one under Settings → Device → Server and confirm the switch.
 - **"N not downloaded" in the library, every sync**: Readeck or a proxy in front of it refused those articles; the log shows each one with its HTTP code. An instant `HTTP 502` from nginx on long, link-heavy articles is usually nginx's response header buffer being too small for Readeck's headers (nginx logs "upstream sent too big header"). Raising it in the Readeck `location` block fixes it:
   ```nginx
   proxy_buffer_size 32k;

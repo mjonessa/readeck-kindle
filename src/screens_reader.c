@@ -128,6 +128,27 @@ void reader_relayout(void)
 	resolve_all();
 }
 
+/* Take over highlights fresh from disk. The one being edited is found again by its key. */
+static void use_highlights(rk_highlights* now)
+{
+	char key[64] = "";
+	if (A.sel_hl >= 0 && (size_t) A.sel_hl < nHR) snprintf(key, sizeof(key), "%s", A.hl.v[HR[A.sel_hl].idx].key);
+	hl_free(&A.hl);
+	A.hl = *now;
+	resolve_all();
+	A.sel_hl = -1;
+	for (size_t i = 0; key[0] && i < nHR; i++)
+		if (!strcmp(A.hl.v[HR[i].idx].key, key)) A.sel_hl = (long) i;
+}
+
+void reader_reload_highlights(void)
+{
+	if (A.screen != SCR_READER && A.screen != SCR_CONTENTS && A.screen != SCR_END) return;
+	rk_highlights now;
+	hl_load(&A.st, A.rid, &now);
+	use_highlights(&now);
+}
+
 void reader_open(rk_item* it)
 {
 	char path[1200];
@@ -513,18 +534,27 @@ static void sel_text(sbuf* out)
 	}
 }
 
+/* Save one highlight. A background sync may have sent or fetched others since we loaded them, so
+ * the change goes into the file on disk and we take the result. */
+static void put_highlight(const rk_highlight* h)
+{
+	rk_highlights now;
+	if (hl_put(&A.st, A.rid, h, &now)) fprintf(stderr, "readeck: couldn't save a highlight\n");
+	use_highlights(&now);
+}
+
 static void save_selection(bool with_note)
 {
 	if (A.sel_hl >= 0 && (size_t) A.sel_hl < nHR) {
 		rk_highlight* h = &A.hl.v[HR[A.sel_hl].idx];
 		snprintf(h->color, sizeof(h->color), "%s", A.sel_color);
 		if (with_note) { free(h->note); h->note = A.note[0] ? strdup(A.note) : NULL; }
-		h->dirty = true;
+		put_highlight(h);
 	} else {
 		block* a = &A.d.v[A.sel_b0];
 		block* z = &A.d.v[A.sel_b1];
 		if (!a->path[0] || !z->path[0] || !a->raw || !z->raw) return;
-		rk_highlight* h = hl_add(&A.hl);
+		rk_highlight* h = hl_new(&A.hl);
 		snprintf(h->start_sel, sizeof(h->start_sel), "%s", a->path);
 		snprintf(h->end_sel, sizeof(h->end_sel), "%s", z->path);
 		h->start_off = (int) a->raw[A.sel_o0];
@@ -535,10 +565,8 @@ static void save_selection(bool with_note)
 		sel_text(&t);
 		h->text  = t.s ? t.s : strdup("");
 		h->note  = with_note && A.note[0] ? strdup(A.note) : NULL;
-		h->dirty = true;
+		put_highlight(h);
 	}
-	hl_save(&A.st, A.rid, &A.hl);
-	resolve_all();
 }
 
 static bool word_at(int x, int y, bool start)
@@ -725,9 +753,9 @@ void reader_action(const hit* h, const in_event* ev)
 			return;
 		case A_SEL_REMOVE:
 			if (A.sel_hl >= 0 && (size_t) A.sel_hl < nHR) {
-				A.hl.v[HR[A.sel_hl].idx].deleted = true;
-				hl_save(&A.st, A.rid, &A.hl);
-				resolve_all();
+				rk_highlight* x = &A.hl.v[HR[A.sel_hl].idx];
+				x->deleted      = true;
+				put_highlight(x);
 			}
 			break;
 		case A_SEL_CANCEL: break;

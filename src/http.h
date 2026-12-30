@@ -4,6 +4,7 @@
 #ifndef RK_HTTP_H
 #define RK_HTTP_H
 
+#include <stdbool.h>
 #include <stddef.h>
 
 typedef struct {
@@ -23,7 +24,15 @@ typedef struct {
 	char   bookmark_id[64]; /* Readeck "Bookmark-Id" header (after saving a link), "" if absent */
 } http_resp;
 
-/* method: "GET", "PATCH", ...; body may be NULL. If out_path is set, the body is
+/* Same scheme, host and port? (compared parsed, not as a prefix). Decides who gets the token. */
+bool http_same_origin(const char* server, const char* url);
+
+/* After a transport failure: is the server itself out of reach (DNS, connect, TLS), as opposed to
+ * this one request going wrong (dropped connection, timeout)? */
+bool http_unreachable(const http_resp* r);
+
+/* The token follows redirects only within the same origin (or its http -> https upgrade).
+ * method: "GET", "PATCH", ...; body may be NULL. If out_path is set, the body is
  * written there instead of into resp->body (used for article downloads). */
 int  http_request(const http_ctx* ctx, const char* method, const char* url, const char* json_body,
                   const char* out_path, http_resp* resp);

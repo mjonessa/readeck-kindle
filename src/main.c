@@ -211,13 +211,22 @@ static void sync_finished(int rc, const sync_result* r)
 	char ts[16];
 	app_clock(ts, sizeof(ts));
 	A.sync_note[0] = '\0';
-	if (rc == 0) {
+	A.sync_failed  = rc != 0;
+	bool quiet     = A.sync_quiet && rc == -1;
+	A.sync_quiet   = false;
+	if (quiet) { /* nobody asked for this one, and it's tried again later */
+		snprintf(A.sync_note, sizeof(A.sync_note), "offline");
+		fprintf(stderr, "readeck: sync on wake: %s\n", r->error);
+	} else if (rc == 0) {
 		free(A.st.last_sync);
 		A.st.last_sync = strdup(ts);
 		A.err[0]       = '\0';
 		A.synced_at    = time(NULL);
+		int n = 0;
 		if (r->not_downloaded)
-			snprintf(A.sync_note, sizeof(A.sync_note), "%d not downloaded", r->not_downloaded);
+			n = snprintf(A.sync_note, sizeof(A.sync_note), "%d not downloaded", r->not_downloaded);
+		if (r->images_missing)
+			snprintf(A.sync_note + n, sizeof(A.sync_note) - (size_t) n, "%simages missing in %d", n ? " \xC2\xB7 " : "", r->images_missing);
 	} else {
 		snprintf(A.err, sizeof(A.err), "%s%s", r->error[0] ? r->error : "Sync didn't finish.",
 		         r->pending ? (r->pending == 1 ? " Your 1 change is saved and will go up next time."
@@ -344,6 +353,7 @@ static void copy_local(rk_item* d, const rk_item* s)
 	d->excluded     = s->excluded;
 	d->dirty        = d->dirty || s->dirty;
 	d->want_archive = s->want_archive;
+	if (!s->archive_sent && !s->want_archive) d->archive_sent = false;
 	d->want_mark    = s->want_mark;
 	d->mark_value   = s->mark_value;
 	item_set_str(&d->add_labels, s->add_labels);
@@ -368,6 +378,10 @@ static void copy_meta(rk_item* d, const rk_item* s)
 	d->has_article      = s->has_article;
 	d->downloaded       = s->downloaded;
 	d->downloaded_words = s->downloaded_words;
+	d->dl_failed        = s->dl_failed;
+	d->images_done      = s->images_done;
+	d->image_tries      = s->image_tries;
+	d->archive_sent     = s->archive_sent;
 	d->bytes            = s->bytes;
 	d->in_rule          = s->in_rule;
 	d->in_collection    = s->in_collection;
@@ -426,6 +440,7 @@ static void bg_child(void)
 void app_sync(bool full)
 {
 	if (!full) { sync_blocking_push(); return; }
+	A.sync_quiet = false; /* asked for, even if one is running already */
 	if (bg_pid > 0) return; /* already running */
 	char p[1200];
 	result_path(p, sizeof(p));
@@ -452,12 +467,34 @@ void app_sync(bool full)
 	close(fds[1]);
 	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
 	fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+	A.sync_tried_at = time(NULL);
 	bg_pid = pid;
 	bg_fd  = fds[0];
 	bg_len = 0;
 	input_watch_sync(bg_fd);
 	snprintf(A.sync_msg, sizeof(A.sync_msg), "Syncing\xE2\x80\xA6");
 	if (A.screen == SCR_LIBRARY) lib_draw_sync_line();
+}
+
+static bool sync_overdue(void)
+{
+	long age = (long) time(NULL) - A.st.last_sync_at;
+	return !A.st.last_sync_at || A.cfg.sync_open_after_min <= 0 || age < 0 || age >= (long) A.cfg.sync_open_after_min * 60L;
+}
+
+/* Woken up: someone who leaves Readeck open never goes through the sync on open. Same setting, same
+ * limit. After a failure (Wi-Fi off, usually) wait as long again, rather than retry on every wake. */
+void app_sync_auto(void)
+{
+	if (!A.cfg.sync_on_start || !A.cfg.server[0] || !A.cfg.token[0] || getenv("RK_NO_SYNC")) return;
+	if (app_syncing() || A.screen == SCR_SERVER || !sync_overdue()) return;
+	if (A.sync_failed) {
+		long since = (long) (time(NULL) - A.sync_tried_at);
+		long wait  = A.cfg.sync_open_after_min > 15 ? A.cfg.sync_open_after_min * 60L : 15 * 60L;
+		if (since >= 0 && since < wait) return;
+	}
+	app_sync(true);
+	A.sync_quiet = true;
 }
 
 static void bg_merge_and_finish(void)
@@ -486,12 +523,18 @@ static void bg_merge_and_finish(void)
 		/* re-apply what changed here while the sync ran */
 		for (size_t i = 0; i < A.st.count; i++) {
 			const rk_item* old = &A.st.items[i];
-			if (!changed_since_snap(old)) continue;
-			rk_item* n = store_find(&nst, old->id);
+			rk_item*       n   = store_find(&nst, old->id);
+			/* a highlight made while the sync was dropping its article: that's a change too */
+			bool hl = !n && !r.switched && hl_any_pending(&A.st, old->id);
+			if (!hl && !changed_since_snap(old)) continue;
+			if (!n && r.switched) continue; /* another server's article */
 			if (!n) { /* added here meanwhile (or dropped by the sync while being changed): keep it */
 				n = store_add(&nst, old->id);
 				if (!n) continue;
 				copy_meta(n, old);
+				char p2[1200];
+				store_article_path(&A.st, old->id, p2, sizeof(p2));
+				if (access(p2, F_OK)) n->downloaded = false; /* its files went with it */
 			}
 			copy_local(n, old);
 		}
@@ -500,6 +543,7 @@ static void bg_merge_and_finish(void)
 		A.st = nst;
 		clear_sync_files();
 		if (A.rid[0]) A.item = store_find(&A.st, A.rid);
+		reader_reload_highlights();
 	} else {
 		if (rc == 0) rc = -2;
 		if (!r.error[0]) snprintf(r.error, sizeof(r.error), "The sync stopped unexpectedly.");
@@ -655,7 +699,11 @@ static void handle(const in_event* ev)
 		sleep_draw();
 		gfx_refresh(RF_FULL);
 		break;
-	case IN_WAKE: A.woke = true; app_redraw(true); break;
+	case IN_WAKE:
+		A.woke = true;
+		app_redraw(true); /* the page first; the sync runs behind it */
+		app_sync_auto();
+		break;
 	case IN_SYNC: bg_read(); break;
 	case IN_ORIENT: {
 		if (A.cfg.orient != ORIENT_AUTO) break;
@@ -744,9 +792,7 @@ int main(int argc, char** argv)
 		server_open();
 	}
 	app_redraw(true);
-	bool overdue = !A.st.last_sync_at || A.cfg.sync_open_after_min <= 0 ||
-	               (long) time(NULL) - A.st.last_sync_at >= (long) A.cfg.sync_open_after_min * 60L;
-	if (A.screen == SCR_LIBRARY && A.cfg.sync_on_start && overdue && !getenv("RK_NO_SYNC")) app_sync(true);
+	if (A.screen == SCR_LIBRARY && A.cfg.sync_on_start && sync_overdue() && !getenv("RK_NO_SYNC")) app_sync(true);
 
 	dev_poke_idle(true);
 	while (A.running && !g_quit) {

@@ -13,15 +13,21 @@
 #include "html.h"
 #include "json.h"
 
+#include <dirent.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 #define PAGE 100
 #define MAX_IMAGES 40
+#define IMAGE_TRIES 10      /* syncs that go back for an article's missing images... */
+#define IMAGE_TRIES_GONE 3  /* ...when the server says they don't exist (404 and the like) */
+#define DROPS_IN_A_ROW 3    /* requests that die before we check that the server is still there */
+#define DROPS_MAX 10        /* and in one sync, before leaving the rest for the next */
 
 typedef struct {
 	const rk_config* cfg;
@@ -30,6 +36,7 @@ typedef struct {
 	void*            user;
 	sync_result*     res;
 	rk_store*        st;
+	int              drops, drops_row; /* downloads whose connection died, though the server is up */
 } ctx;
 
 static void status(ctx* c, const char* msg, int done, int total)
@@ -81,6 +88,19 @@ static bool auth_failed(ctx* c, int st)
 	return true;
 }
 
+static void init_ctx(ctx* c, const rk_config* cfg, rk_store* st, const char* tmp, sync_status_cb cb, void* user,
+                     sync_result* res)
+{
+	memset(res, 0, sizeof(*res));
+	memset(c, 0, sizeof(*c));
+	c->cfg  = cfg;
+	c->cb   = cb;
+	c->user = user;
+	c->res  = res;
+	c->st   = st;
+	api_init(&c->api, cfg, tmp);
+}
+
 /* ---------------------------------------------------------------- push */
 
 static void json_list(sbuf* b, const char* key, const char* csv, bool* first)
@@ -112,7 +132,7 @@ static int push_item(ctx* c, rk_item* it)
 	sb_putc(&b, '{');
 #define SEP (first ? (first = false, "") : ",")
 	if (it->dirty) sb_printf(&b, "%s\"read_progress\":%d", SEP, it->progress);
-	if (it->want_archive) sb_printf(&b, "%s\"is_archived\":true", SEP);
+	if (it->want_archive && !it->archive_sent) sb_printf(&b, "%s\"is_archived\":true", SEP);
 	if (it->want_mark) sb_printf(&b, "%s\"is_marked\":%s", SEP, it->mark_value ? "true" : "false");
 #undef SEP
 	if (it->add_labels && *it->add_labels) json_list(&b, "add_labels", it->add_labels, &first);
@@ -142,54 +162,57 @@ static void hl_payload(sbuf* b, const rk_highlight* h, bool create)
 	sb_putc(b, '}');
 }
 
+/* Send one highlight. Returns the HTTP status, 0 offline. */
+static int push_highlight(ctx* c, const char* item, rk_highlight* h)
+{
+	if (h->deleted) {
+		int st = h->id[0] ? api_annotation_delete(&c->api, item, h->id) : 204; /* never sent: just forget it */
+		return st == 404 ? 204 : st;
+	}
+	int st = 404;
+	for (int create = !h->id[0]; create <= 1 && st == 404; create++) { /* gone in Readeck: the change here wins, make it again */
+		sbuf b;
+		sb_init(&b);
+		hl_payload(&b, h, create);
+		st = create ? api_annotation_create(&c->api, item, b.s, h->id, sizeof(h->id))
+		            : api_annotation_update(&c->api, item, h->id, b.s);
+		sb_free(&b);
+	}
+	return st;
+}
+
 static int push_highlights(ctx* c, rk_item* it)
 {
 	rk_highlights hs;
 	hl_load(c->st, it->id, &hs);
-	bool changed = false;
 	for (size_t i = 0; i < hs.n; i++) {
 		rk_highlight* h = &hs.v[i];
-		int           st;
-		if (h->deleted) {
-			if (h->id[0]) {
-				st = api_annotation_delete(&c->api, it->id, h->id);
-				if (!st) { hl_free(&hs); return -1; }
-				if (st != 404 && (st < 200 || st >= 300)) { slog(c, "highlight delete HTTP %d", st); continue; }
-			}
-			h->deleted = false;
-			h->dirty   = false;
-			h->id[0]   = '\x01'; /* tombstone: removed below */
-			changed    = true;
+		if (!h->deleted && !h->dirty) continue;
+		int st = push_highlight(c, it->id, h);
+		if (!st) { hl_free(&hs); return -1; }
+		if (st >= 200 && st < 300) {
+			/* note it on disk straight away: the reader may be adding highlights to the same file */
+			hl_settle(c->st, it->id, h);
 			c->res->highlights++;
-		} else if (h->dirty) {
-			sbuf b;
-			sb_init(&b);
-			hl_payload(&b, h, !h->id[0]);
-			if (!h->id[0]) st = api_annotation_create(&c->api, it->id, b.s, h->id, sizeof(h->id));
-			else st = api_annotation_update(&c->api, it->id, h->id, b.s);
-			sb_free(&b);
-			if (!st) { hl_free(&hs); return -1; }
-			if (st >= 200 && st < 300) {
-				h->dirty = false;
-				changed  = true;
-				c->res->highlights++;
-			} else {
-				slog(c, "highlight on %s: HTTP %d", it->id, st);
-				fail(c, "Readeck didn't accept a highlight (HTTP %d).", st);
-			}
+		} else if (h->deleted) {
+			slog(c, "highlight delete HTTP %d", st);
+		} else {
+			slog(c, "highlight on %s: HTTP %d", it->id, st);
+			if (st == 404) continue; /* the bookmark is gone: the pull finds out for sure */
+			fail(c, "Readeck didn't accept a highlight in \xE2\x80\x9C%.80s\xE2\x80\x9D (HTTP %d). It's kept on the Kindle.",
+			     it->title, st);
 		}
-	}
-	if (changed) {
-		size_t k = 0;
-		for (size_t i = 0; i < hs.n; i++) {
-			if (hs.v[i].id[0] == '\x01') { free(hs.v[i].text); free(hs.v[i].note); continue; }
-			hs.v[k++] = hs.v[i];
-		}
-		hs.n = k;
-		hl_save(c->st, it->id, &hs);
 	}
 	hl_free(&hs);
 	return 0;
+}
+
+/* Archived in Readeck, but a highlight hasn't been accepted: the only copy is here, so the article
+ * stays until it is (or the highlight is removed). push() lets go of it then. */
+static void keep_for_highlight(ctx* c, rk_item* it)
+{
+	slog(c, "%s kept: it has a highlight that isn't sent", it->id);
+	it->want_archive = it->archive_sent = true;
 }
 
 static int push(ctx* c)
@@ -205,14 +228,27 @@ static int push(ctx* c)
 		}
 		if (!item_pending(it)) { i++; continue; }
 		status(c, "Sending your changes", done++, total);
-		int code = push_item(c, it);
+		char id[64];
+		snprintf(id, sizeof(id), "%s", it->id);
+		bool was_sent = it->archive_sent;
+		if (was_sent && !it->dirty && !it->want_mark && !(it->add_labels && *it->add_labels) &&
+		    !(it->del_labels && *it->del_labels)) { /* only its highlights were left */
+			if (store_remove_sent(st, id)) slog(c, "%s archived", id);
+			else i++;
+			continue;
+		}
+		int  code     = push_item(c, it);
 		if (!code) return -1;
 		if (auth_failed(c, code)) return -2;
-		if (code == 404 || (code >= 200 && code < 300 && it->want_archive)) {
-			slog(c, "%s %s", it->id, code == 404 ? "gone on server" : "archived");
+		if (code == 404) { /* deleted in Readeck: nowhere left to send anything */
+			slog(c, "%s gone on server", it->id);
 			store_remove(st, it->id);
-			c->res->pushed += code != 404;
 			continue;
+		}
+		if (code >= 200 && code < 300 && it->want_archive) {
+			c->res->pushed += !was_sent;
+			if (store_remove_sent(st, id)) { slog(c, "%s archived", id); continue; }
+			keep_for_highlight(c, it);
 		}
 		if (code >= 200 && code < 300) {
 			if (it->dirty) it->server_progress = it->progress;
@@ -220,7 +256,7 @@ static int push(ctx* c)
 			it->dirty = it->want_mark = false;
 			free(it->add_labels); it->add_labels = NULL;
 			free(it->del_labels); it->del_labels = NULL;
-			c->res->pushed++;
+			c->res->pushed += !it->want_archive;
 		} else {
 			slog(c, "update %s: HTTP %d", it->id, code);
 			fail(c, "Readeck didn't accept a change (HTTP %d).", code);
@@ -279,6 +315,7 @@ static rk_item* apply_remote(rk_store* st, const jval* b, int* added)
 		it->progress = sp; /* read further elsewhere */
 		it->pos      = sp >= 100 ? 0 : sp / 100.0;
 	}
+	if (it->archive_sent && !json_bool(b, "is_archived", false)) it->want_archive = it->archive_sent = false; /* taken out of the archive again */
 	it->server_progress = sp;
 	it->server_marked   = json_bool(b, "is_marked", false);
 	it->has_article     = json_bool(b, "has_article", true) && (int) json_num(b, "state", 0) != 2;
@@ -336,10 +373,12 @@ static int pull_full(ctx* c)
 	 * rule's collection may be archived on purpose. */
 	for (size_t i = 0; i < st->count;) {
 		rk_item* it = &st->items[i];
-		if (ids_has(&seen, it->id) || item_pending(it) || it->in_collection) { i++; continue; }
-		if (it->pinned) {
+		if (ids_has(&seen, it->id) || (item_pending(it) && !it->archive_sent) || it->in_collection) { i++; continue; }
+		bool unsent = hl_any_pending(st, it->id);
+		if (it->pinned || unsent) {
 			jval* b = api_get(&c->api, it->id);
 			if (b) {
+				if (!it->pinned && json_bool(b, "is_archived", false)) keep_for_highlight(c, it);
 				apply_remote(st, b, NULL);
 				json_free(b);
 				i++;
@@ -347,8 +386,10 @@ static int pull_full(ctx* c)
 			}
 			if (c->api.last.status != 404) { i++; continue; } /* keep on errors */
 		}
-		if (it->downloaded) c->res->removed++;
-		store_remove(st, it->id);
+		bool had = it->downloaded;
+		if (unsent) store_remove(st, it->id); /* deleted in Readeck, highlights and all */
+		else if (!store_remove_sent(st, it->id)) { i++; continue; } /* highlighted just now */
+		c->res->removed += had;
 	}
 	ids_free(&seen);
 	store_save(st);
@@ -373,14 +414,16 @@ static int fetch_ids(ctx* c, char** ids, size_t n)
 		for (jval* b = arr->child; b; b = b->next) {
 			const char* id = json_str(b, "id", NULL);
 			if (!id) continue;
-			rk_item* it = store_find(c->st, id);
+			rk_item* it     = store_find(c->st, id);
+			bool     pinned = it && it->pinned;
 			if (json_bool(b, "is_archived", false)) {
 				/* archived elsewhere: drop unless we're keeping it on purpose */
 				if (it && !it->pinned && !it->in_collection && !item_pending(it)) {
-					if (it->downloaded) c->res->removed++;
-					store_remove(c->st, it->id);
+					bool had = it->downloaded;
+					if (store_remove_sent(c->st, it->id)) c->res->removed += had;
+					else keep_for_highlight(c, it);
 				}
-				if (!it || !it->pinned) continue;
+				if (!pinned) continue;
 			}
 			apply_remote(c->st, b, &c->res->added);
 		}
@@ -504,6 +547,7 @@ static int collect(ctx* c)
 bool sync_keep(const rk_item* it)
 {
 	if (!it->has_article && !it->downloaded) return false;
+	if (it->excluded && it->archive_sent) return false; /* removed by hand; only its highlights wait */
 	if (it->pinned || item_pending(it)) return true;
 	if (it->excluded) return false;
 	if (it->progress > 0 && it->progress < 100) return true; /* in progress */
@@ -577,25 +621,84 @@ int sync_apply_rule(const rk_config* cfg, rk_store* st, long now)
 /* ---------------------------------------------------------------- fetch */
 
 typedef struct {
-	ctx*     c;
-	rk_item* it;
-	char     dir[1200];
-	int      n;
-	int      ok;
+	ctx*  c;
+	char  dir[1200];
+	bool  refresh;           /* fetch images we already have, too */
+	int   n;
+	int   missing, gone;     /* not here after this; of those, the server says there's no such image */
+	int   dead;              /* connections that failed in a row */
+	bool  down;              /* our own server went away */
+	char  names[MAX_IMAGES][64];
 } img_job;
 
 static void fetch_image(void* u, const char* src)
 {
 	img_job* j = u;
+	ctx*     c = j->c;
 	if (j->n >= MAX_IMAGES) return;
-	j->n++;
-	char name[64], path[1300];
-	html_image_name(src, name, sizeof(name));
+	char* name = j->names[j->n++];
+	char  path[1300];
+	html_image_name(src, name, sizeof(j->names[0]));
 	snprintf(path, sizeof(path), "%s/%s", j->dir, name);
 	struct stat sb;
-	if (!stat(path, &sb)) { j->ok++; return; }
-	int code = api_download(&j->c->api, src, path);
-	if (code == 200) j->ok++;
+	bool        have = !stat(path, &sb);
+	if (have && !j->refresh) return;
+	if (src[0] != '/' && strncasecmp(src, "http://", 7) && strncasecmp(src, "https://", 8)) return; /* nothing to fetch */
+	if (j->down || j->dead >= DROPS_IN_A_ROW) { j->missing++; return; }
+	int code = api_download(&c->api, src, path);
+	j->dead  = code ? 0 : j->dead + 1;
+	if (code == 200) return;
+	if (code) slog(c, "image %.80s: HTTP %d", src, code);
+	else slog(c, "image %.80s: curl exit %d", src, c->api.last.curl_exit);
+	if (!code && http_unreachable(&c->api.last) && (src[0] == '/' || http_same_origin(c->cfg->server, src))) j->down = true;
+	j->missing++;
+	if (code >= 400 && code < 500 && code != 408 && code != 425 && code != 429) j->gone++;
+}
+
+/* Fetch an article's missing images (all of them with refresh) and note whether it now has them.
+ * Returns -1 when our server can't be reached. */
+static int fetch_images(ctx* c, rk_item* it, bool refresh)
+{
+	char path[1200];
+	store_article_path(c->st, it->id, path, sizeof(path));
+	char* html = read_file(path, NULL);
+	if (!html) return 0;
+	img_job* j = calloc(1, sizeof(*j));
+	if (!j) abort();
+	j->c       = c;
+	j->refresh = refresh;
+	store_image_dir(c->st, it->id, j->dir, sizeof(j->dir));
+	mkdir(j->dir, 0755);
+	html_each_image(html, fetch_image, j);
+	free(html);
+	if (refresh) { /* images the new text no longer uses */
+		DIR*           d = opendir(j->dir);
+		struct dirent* e;
+		while (d && (e = readdir(d))) {
+			bool used = e->d_name[0] == '.';
+			for (int i = 0; i < j->n && !used; i++) used = !strcmp(j->names[i], e->d_name);
+			if (used) continue;
+			char p[1500];
+			snprintf(p, sizeof(p), "%s/%s", j->dir, e->d_name);
+			unlink(p);
+		}
+		if (d) closedir(d);
+	}
+	int rc = j->down ? -1 : 0;
+	if (!j->missing) {
+		it->images_done = true;
+		it->image_tries = 0;
+	} else if (!rc) { /* being offline isn't the images' fault */
+		it->images_done = false;
+		it->image_tries++;
+		if (it->image_tries >= (j->gone == j->missing ? IMAGE_TRIES_GONE : IMAGE_TRIES)) {
+			slog(c, "%s: giving up on %d missing images", it->id, j->missing);
+			it->images_done = true;
+		} else c->res->images_missing++;
+	} else it->images_done = false;
+	free(j);
+	store_measure(c->st, it);
+	return rc;
 }
 
 static void merge_remote_highlights(ctx* c, rk_item* it)
@@ -603,6 +706,7 @@ static void merge_remote_highlights(ctx* c, rk_item* it)
 	jval* arr = api_annotations(&c->api, it->id);
 	if (!arr) return;
 	rk_highlights local, out = { 0 };
+	int           lock = hl_lock(c->st); /* after the network call: the reader may be waiting to save */
 	hl_load(c->st, it->id, &local);
 	/* keep local unsent work, take everything else from the server */
 	for (size_t i = 0; i < local.n; i++) {
@@ -621,6 +725,12 @@ static void merge_remote_highlights(ctx* c, rk_item* it)
 		if (skip) continue;
 		rk_highlight* h = hl_add(&out);
 		snprintf(h->id, sizeof(h->id), "%s", id);
+		snprintf(h->key, sizeof(h->key), "%s", id);
+		for (size_t i = 0; i < local.n; i++)
+			if (*id && !strcmp(local.v[i].id, id)) {
+				snprintf(h->key, sizeof(h->key), "%s", local.v[i].key);
+				h->created = local.v[i].created;
+			}
 		snprintf(h->start_sel, sizeof(h->start_sel), "%s", json_str(a, "start_selector", ""));
 		snprintf(h->end_sel, sizeof(h->end_sel), "%s", json_str(a, "end_selector", ""));
 		h->start_off = (int) json_num(a, "start_offset", 0);
@@ -632,39 +742,50 @@ static void merge_remote_highlights(ctx* c, rk_item* it)
 	}
 	json_free(arr);
 	hl_save(c->st, it->id, &out);
+	hl_unlock(lock);
 	hl_free(&local);
 	hl_free(&out);
 }
 
-static int fetch_item(ctx* c, rk_item* it)
+/* 0 downloaded, 1 this article wouldn't come (retried next time), -1 the server can't be reached.
+ * The new text replaces the old only once it's all here. */
+static int fetch_item(ctx* c, rk_item* it, bool refresh)
 {
 	char path[1200];
 	store_article_path(c->st, it->id, path, sizeof(path));
 	int code = api_article(&c->api, it->id, path);
-	if (!code) return -1;
 	if (code != 200) {
-		/* one bad article (e.g. a proxy 502 on a huge page) shouldn't fail the whole sync: count it,
-		 * it's retried next time */
-		slog(c, "article %s: HTTP %d", it->id, code);
-		if (!c->res->not_downloaded++) snprintf(c->res->dl_error, sizeof(c->res->dl_error), "HTTP %d", code);
-		return 0;
+		/* one bad article (e.g. a proxy 502 on a huge page, or a connection that's dropped every time)
+		 * shouldn't fail the whole sync, or stop the ones after it: count it, it's retried next time */
+		http_resp last = c->api.last;
+		if (!code && http_unreachable(&last)) return -1;
+		char why[80];
+		if (code) snprintf(why, sizeof(why), "HTTP %d", code);
+		else snprintf(why, sizeof(why), "%s", http_error_text(&last));
+		slog(c, "article %s: %s", it->id, why);
+		it->dl_failed = true;
+		if (!c->res->not_downloaded++) snprintf(c->res->dl_error, sizeof(c->res->dl_error), "%s", why);
+		if (code) { c->drops_row = 0; return 1; }
+		c->drops++;
+		if (++c->drops_row >= DROPS_IN_A_ROW) { /* bad articles, or is the connection gone? */
+			json_free(api_info(&c->api));
+			if (!c->api.last.status) { c->api.last = last; return -1; }
+			c->drops_row = 0;
+		}
+		return 1;
 	}
+	c->drops_row         = 0;
+	it->dl_failed        = false;
 	it->downloaded       = true;
 	it->downloaded_words = it->word_count;
-	if (c->cfg->download_images) {
-		char* html = read_file(path, NULL);
-		if (html) {
-			img_job j = { .c = c, .it = it };
-			store_image_dir(c->st, it->id, j.dir, sizeof(j.dir));
-			mkdir(j.dir, 0755);
-			html_each_image(html, fetch_image, &j);
-			free(html);
-		}
-	}
-	merge_remote_highlights(c, it);
+	int rc = 0;
+	if (refresh || !c->cfg->download_images) it->image_tries = 0;
+	it->images_done = false;
+	if (c->cfg->download_images) rc = fetch_images(c, it, refresh);
+	if (!rc) merge_remote_highlights(c, it);
 	store_measure(c->st, it);
 	c->res->downloaded++;
-	return 0;
+	return rc;
 }
 
 static int fetch(ctx* c)
@@ -681,16 +802,102 @@ static int fetch(ctx* c)
 		if (keep && !it->downloaded && it->has_article) total++;
 	}
 	store_save(st);
+	bool* tried = calloc(st->count ? st->count : 1, sizeof(bool));
+	if (!tried) abort();
+	/* the ones that went wrong last time go last, so they can't hold up the rest */
+	for (int again = 0; again < 2; again++) {
+		for (size_t i = 0; i < st->count; i++) {
+			rk_item* it = &st->items[i];
+			if (!sync_keep(it) || !it->has_article || it->downloaded) continue;
+			if (!again && it->dl_failed) continue;
+			if (tried[i]) continue;
+			tried[i] = true;
+			if (c->drops >= DROPS_MAX) {
+				slog(c, "%d connections dropped, leaving the rest for the next sync", c->drops);
+				c->res->not_downloaded++;
+				continue;
+			}
+			status(c, "Downloading articles", done++, total);
+			int rc = fetch_item(c, it, false);
+			if (rc < 0) { store_save(st); free(tried); return -1; }
+			if (done % 5 == 0) store_save(st);
+		}
+	}
+	/* images that didn't come with their article, or were switched off then */
 	for (size_t i = 0; i < st->count; i++) {
 		rk_item* it = &st->items[i];
-		if (!sync_keep(it) || !it->has_article) continue;
-		if (it->downloaded) continue;
-		status(c, "Downloading articles", done++, total);
-		if (fetch_item(c, it)) { store_save(st); return -1; }
-		if (done % 5 == 0) store_save(st);
+		if (!it->downloaded || it->images_done) continue;
+		if (!c->cfg->download_images) { it->image_tries = 0; continue; } /* a fresh start when they're back on */
+		if (tried[i]) continue; /* just now */
+		status(c, "Checking for missing images", 0, 0);
+		if (fetch_images(c, it, false)) { store_save(st); free(tried); return -1; }
 	}
+	free(tried);
 	store_save(st);
 	return 0;
+}
+
+/* ---------------------------------------------------------------- whose library is this? */
+
+static bool same_server(const char* a, const char* b)
+{
+	if (!http_same_origin(a, b) && !http_same_origin(b, a)) return !strcmp(a, b);
+	const char* pa = strchr(strstr(a, "://") + 3, '/');
+	const char* pb = strchr(strstr(b, "://") + 3, '/');
+	return !strcmp(pa ? pa : "", pb ? pb : "");
+}
+
+/* Does the library belong to the server and account we're signed in to? 0 yes, 1 no, -1 can't reach
+ * the server, -2 it won't say. A new address for the same Readeck (http -> https, another name)
+ * or a renamed account still knows our articles, so ask before calling it another library: ids are
+ * unique, and an account only sees its own. */
+static int check_library(ctx* c)
+{
+	rk_store* st = c->st;
+	char      account[128];
+	int       code = api_account(&c->api, account, sizeof(account));
+	if (!code) return -1;
+	if (code == 401) { auth_failed(c, code); return -2; }
+	bool server = st->owner_server[0] && same_server(st->owner_server, c->cfg->server);
+	bool same   = !st->count || (server && (!account[0] || !strcmp(account, st->owner_account)));
+	if (!same) {
+		const char* ids[50];
+		size_t      n = 0, step = st->count / 50 + 1;
+		for (size_t i = 0; i < st->count && n < 50; i += step) ids[n++] = st->items[i].id;
+		api_query q   = { .archived = -1, .limit = (int) n, .ids = ids, .nids = (int) n };
+		jval*     arr = api_list(&c->api, &q, NULL);
+		code          = c->api.last.status;
+		if (!arr) {
+			if (!code) return -1;
+			if (!auth_failed(c, code)) fail(c, "Readeck sent an unexpected answer (HTTP %d).", code);
+			return -2;
+		}
+		for (jval* b = arr->child; b && !same; b = b->next) same = store_find(st, json_str(b, "id", "")) != NULL;
+		json_free(arr);
+	}
+	if (!same) return 1;
+	snprintf(st->owner_server, sizeof(st->owner_server), "%s", c->cfg->server);
+	if (account[0] || !server) snprintf(st->owner_account, sizeof(st->owner_account), "%s", account);
+	return 0;
+}
+
+int sync_check_library(const rk_config* cfg, rk_store* st, const char* tmp_dir)
+{
+	sync_result res;
+	ctx         c;
+	init_ctx(&c, cfg, st, tmp_dir, NULL, NULL, &res);
+	int rc = check_library(&c);
+	return rc < 0 ? -1 : rc;
+}
+
+/* Changes made for another server or account must not go to this one */
+static int refuse_other(ctx* c)
+{
+	int n = store_unsent(c->st);
+	fail(c, "This Kindle still has unsent changes in %d article%s for %s. To let them go and switch, connect again in Device â Server.",
+	     n, n == 1 ? "" : "s", c->st->owner_server[0] ? c->st->owner_server : "another account");
+	slog(c, "the library is for %s (%s), not %s", c->st->owner_server, c->st->owner_account, c->cfg->server);
+	return -2;
 }
 
 /* Refresh highlights from the server for articles changed since the last sync */
@@ -701,19 +908,6 @@ static void refresh_highlights(ctx* c, char** prev_updated)
 		if (!it->downloaded || !prev_updated[i]) continue;
 		if (strcmp(prev_updated[i], it->updated)) merge_remote_highlights(c, it);
 	}
-}
-
-static void init_ctx(ctx* c, const rk_config* cfg, rk_store* st, const char* tmp, sync_status_cb cb, void* user,
-                     sync_result* res)
-{
-	memset(res, 0, sizeof(*res));
-	memset(c, 0, sizeof(*c));
-	c->cfg  = cfg;
-	c->cb   = cb;
-	c->user = user;
-	c->res  = res;
-	c->st   = st;
-	api_init(&c->api, cfg, tmp);
 }
 
 static void count_pending(ctx* c)
@@ -735,6 +929,28 @@ int sync_run(const rk_config* cfg, rk_store* st, const char* tmp_dir, sync_statu
 
 	/* server version / features, cached */
 	jval* info = api_info(&c.api);
+	if (!info && !c.api.last.status) {
+		offline(&c);
+		count_pending(&c);
+		return -1;
+	}
+	int rc = check_library(&c);
+	if (rc == 1) {
+		if (store_unsent(st)) rc = refuse_other(&c);
+		else {
+			slog(&c, "now on %s: starting a new library (it was for %s)", cfg->server, st->owner_server);
+			store_reset(st);
+			res->switched = true;
+			rc            = check_library(&c); /* empty now: notes whose it is */
+			store_save(st);
+		}
+	}
+	if (rc) {
+		json_free(info);
+		if (rc == -1) offline(&c);
+		count_pending(&c);
+		return rc;
+	}
 	if (info) {
 		jval*       ver = json_get(info, "version");
 		const char* v   = ver && ver->type == J_OBJ ? json_str(ver, "canonical", "") : json_str(info, "version", "");
@@ -745,13 +961,9 @@ int sync_run(const rk_config* cfg, rk_store* st, const char* tmp_dir, sync_statu
 		for (jval* f = feats ? feats->child : NULL; f; f = f->next)
 			if (f->type == J_STR && !strcmp(f->str, "oauth")) st->server_oauth = true;
 		json_free(info);
-	} else if (!c.api.last.status) {
-		offline(&c);
-		count_pending(&c);
-		return -1;
 	}
 
-	int rc = push(&c);
+	rc = push(&c);
 	if (rc == -1) { offline(&c); count_pending(&c); store_save(st); return -1; }
 	if (rc) { count_pending(&c); return rc; }
 
@@ -798,17 +1010,23 @@ int sync_push_only(const rk_config* cfg, rk_store* st, const char* tmp_dir, sync
 	ctx c;
 	init_ctx(&c, cfg, st, tmp_dir, NULL, NULL, res);
 	if (!cfg->server[0] || !cfg->token[0]) return -2;
-	int rc = push(&c);
+	int rc = check_library(&c);
+	if (rc == 1) rc = store_unsent(st) ? refuse_other(&c) : 0;
+	else if (!rc) rc = push(&c);
 	if (rc == -1) offline(&c);
 	count_pending(&c);
 	return rc;
 }
 
-int sync_fetch_one(const rk_config* cfg, rk_store* st, const char* tmp_dir, const char* id, char* err, size_t errn)
+int sync_fetch_one(const rk_config* cfg, rk_store* st, const char* tmp_dir, const char* id, bool refresh, char* err, size_t errn)
 {
 	sync_result res;
 	ctx         c;
 	init_ctx(&c, cfg, st, tmp_dir, NULL, NULL, &res);
+	if (st->count && st->owner_server[0] && !same_server(st->owner_server, cfg->server)) {
+		snprintf(err, errn, "The server has changed: sync first.");
+		return -1;
+	}
 	jval* b = api_get(&c.api, id);
 	if (!b) {
 		snprintf(err, errn, c.api.last.status ? "Readeck answered HTTP %d." : "Couldn't reach your Readeck server.",
@@ -820,9 +1038,10 @@ int sync_fetch_one(const rk_config* cfg, rk_store* st, const char* tmp_dir, cons
 	if (!it) return -1;
 	it->pinned   = true;
 	it->excluded = false;
-	int rc       = fetch_item(&c, it);
+	int rc       = fetch_item(&c, it, refresh);
+	bool have    = c.res->downloaded > 0; /* the text is in, even if the connection went during its images */
 	store_save(st);
-	if (rc || !it->downloaded) {
+	if (rc && !have) {
 		if (res.error[0]) snprintf(err, errn, "%s", res.error);
 		else if (res.dl_error[0]) snprintf(err, errn, "Readeck wouldn't send the article (%s).", res.dl_error);
 		else snprintf(err, errn, "Download failed.");

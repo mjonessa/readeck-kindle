@@ -12,12 +12,20 @@ GET/POST /api/bookmarks/<id>/annotations, PATCH/DELETE .../annotations/<aid>
 POST   /api/oauth/client, /api/oauth/device, /api/oauth/token  (device flow; /_approve approves)
 POST   /api/bookmarks {url, labels}               202 + Bookmark-Id (saving a link)
 Test helpers: GET /_state, POST /_set {id: fields|null}, POST /_approve, GET /_log,
-              POST /_delay {"article": seconds} (slow article downloads, for interrupting a sync)
+              POST /_delay {"article": seconds, "annotation": seconds} (slow article downloads, for
+              interrupting a sync; slow highlight creation, for highlighting during one)
+              POST /_fail {"annotation": 500, "image": 503} (answer these with an error; 0 = work again)
+              GET /_images: every image request, as [path, Authorization header or ""]
+              Bookmark fields starting with _ change how its article is served: _article_status (an
+              error code), _article_drop (close the connection), _html (its text)
+              /img/redirect/<url> redirects there
+Environment: MOCK_NO_SYNC=1 (no /api/bookmarks/sync), MOCK_USER (account name), MOCK_IDS (id prefix)
 """
 import base64
 import datetime
 import json
 import os
+import socket
 import struct
 import sys
 import time
@@ -38,7 +46,11 @@ COLLECTIONS = {
 }
 NO_SYNC_ROUTE = os.environ.get("MOCK_NO_SYNC") == "1"
 STATS = {"list_calls": 0, "sync_calls": 0}
-DELAY = {"article": 0.0}
+DELAY = {"article": 0.0, "annotation": 0.0}
+FAIL = {"annotation": 0, "image": 0}
+IMAGES = []
+USER = os.environ.get("MOCK_USER", "jonesy")
+IDS = os.environ.get("MOCK_IDS", "bm")
 
 
 def now_iso():
@@ -63,7 +75,7 @@ LABELS = ["homelab", "energy", "linux", "e-ink", "longreads"]
 
 def seed(n):
     for i in range(n):
-        bid = f"bm{i:03d}"
+        bid = f"{IDS}{i:03d}"
         BOOKMARKS[bid] = {
             "id": bid,
             "title": f"Test article {i}",
@@ -131,14 +143,21 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, LOG)
         if u.path == "/_stats":
             return self._send(200, STATS)
+        if u.path == "/_images":
+            return self._send(200, IMAGES)
         if p[0] == "img":
+            IMAGES.append([self.path, self.headers.get("Authorization", "")])
+            if FAIL["image"]:
+                return self._send(FAIL["image"], b"no image", "text/plain")
+            if self.path.startswith("/img/redirect/"):
+                return self._send(302, b"", "text/plain", {"Location": self.path[len("/img/redirect/"):]})
             return self._send(200, PNG, "image/png")
         if u.path == "/api/info":
             return self._send(200, {"version": {"canonical": "0.22.1"}, "features": ["oauth", "email"]})
         if not self._auth():
             return
         if u.path == "/api/profile":
-            return self._send(200, {"user": {"username": "jonesy"}})
+            return self._send(200, {"user": {"username": USER}})
         if u.path == "/api/bookmarks/sync":
             if NO_SYNC_ROUTE:
                 return self._send(404, {"status": 404})
@@ -190,9 +209,13 @@ class H(BaseHTTPRequestHandler):
             if p[3] == "article":
                 if b.get("_article_status"):  # test hook: a proxy that won't pass this article on
                     return self._send(b["_article_status"], b"<html>Bad Gateway</html>", "text/html")
+                if b.get("_article_drop"):  # test hook: the connection dies before any answer
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
                 if DELAY["article"]:
                     time.sleep(DELAY["article"])
-                return self._send(200, ARTICLE.encode(), "text/html; charset=utf-8")
+                return self._send(200, b.get("_html", ARTICLE).encode(), "text/html; charset=utf-8")
             if p[3] == "annotations":
                 return self._send(200, list(ANNOTATIONS.get(p[2], {}).values()))
         self._send(404, {"status": 404})
@@ -250,6 +273,9 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/_delay":
             DELAY.update(data)
             return self._send(200, {"ok": True})
+        if u.path == "/_fail":
+            FAIL.update(data)
+            return self._send(200, {"ok": True})
         if u.path == "/_approve":
             OAUTH["approved"] = True
             return self._send(200, {"ok": True})
@@ -296,9 +322,12 @@ class H(BaseHTTPRequestHandler):
             for k in ("start_selector", "start_offset", "end_selector", "end_offset", "color"):
                 if k not in data:
                     return self._send(422, {"status": 422, "missing": k})
+            if FAIL["annotation"]:
+                return self._send(FAIL["annotation"], {"status": FAIL["annotation"]})
             anns = ANNOTATIONS.setdefault(p[2], {})
             aid = f"an{len(anns) + 1}"
             anns[aid] = {"id": aid, **data}
+            time.sleep(DELAY["annotation"])  # created, but the answer takes a while
             return self._send(201, anns[aid])
         self._send(404, {"status": 404})
 

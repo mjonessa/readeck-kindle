@@ -52,7 +52,12 @@ static int cmp_items(const void* a, const void* b)
 	return c ? c : strcmp(x->id, y->id);
 }
 
-static bool on_kindle(const rk_item* it) { return it->downloaded && !it->want_archive && !it->excluded; }
+/* Archived articles go straight away, but one that Readeck has archived while refusing a highlight
+ * comes back: the highlight is only here, and this is where to look at it or remove it. */
+static bool on_kindle(const rk_item* it)
+{
+	return it->downloaded && (!it->want_archive || it->archive_sent) && !it->excluded;
+}
 
 int lib_build_visible(void)
 {
@@ -335,16 +340,20 @@ static void item_action(int act)
 		if (busy_syncing()) return;
 		app_status("Fetching the latest text\xE2\x80\xA6");
 		bool on = false;
-		dev_wifi_ensure(30, &on, app_status);
+		if (!dev_wifi_ensure(30, &on, app_status)) {
+			if (on && A.cfg.wifi_off_after_sync) dev_wifi_off();
+			snprintf(A.status, sizeof(A.status), "Wi-Fi isn't connected. The copy on the Kindle is unchanged.");
+			break;
+		}
 		char err[256] = "", id[64];
 		snprintf(id, sizeof(id), "%s", it->id);
 		bool was_pinned = it->pinned;
-		store_delete_files(&A.st, it);
-		int rc = sync_fetch_one(&A.cfg, &A.st, A.tmp, id, err, sizeof(err));
+		/* the new text replaces the old when it's all here, so a failure loses nothing */
+		int rc = sync_fetch_one(&A.cfg, &A.st, A.tmp, id, true, err, sizeof(err));
 		it = store_find(&A.st, id);
 		if (it) it->pinned = was_pinned;
 		if (on && A.cfg.wifi_off_after_sync) dev_wifi_off();
-		snprintf(A.status, sizeof(A.status), rc ? "Couldn't re-download: %s" : "Updated. Your place is kept by percentage.", err);
+		snprintf(A.status, sizeof(A.status), rc ? "Couldn't re-download, so the old copy stays: %s" : "Updated. Your place is kept by percentage.", err);
 		break;
 	}
 	case A_ITEM_ARCHIVE:
@@ -697,7 +706,7 @@ static void save_link(const char* url)
 	}
 	app_status("Downloading\xE2\x80\xA6");
 	char err[256] = "";
-	if (sync_fetch_one(&A.cfg, &A.st, A.tmp, id, err, sizeof(err)))
+	if (sync_fetch_one(&A.cfg, &A.st, A.tmp, id, false, err, sizeof(err)))
 		snprintf(A.status, sizeof(A.status), "Saved to Readeck, but the download failed: %s", err);
 	else snprintf(A.status, sizeof(A.status), "Saved, downloaded and pinned.");
 }
@@ -798,7 +807,7 @@ static void br_get(jval* b)
 	snprintf(line, sizeof(line), "Downloading \xE2\x80\x9C%.60s\xE2\x80\x9D\xE2\x80\xA6", json_str(b, "title", ""));
 	app_status(line);
 	char err[256] = "";
-	if (sync_fetch_one(&A.cfg, &A.st, A.tmp, id, err, sizeof(err))) snprintf(A.status, sizeof(A.status), "Couldn't get it: %s", err);
+	if (sync_fetch_one(&A.cfg, &A.st, A.tmp, id, false, err, sizeof(err))) snprintf(A.status, sizeof(A.status), "Couldn't get it: %s", err);
 	else snprintf(A.status, sizeof(A.status), "On the Kindle and pinned.");
 }
 

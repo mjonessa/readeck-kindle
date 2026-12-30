@@ -29,6 +29,9 @@ typedef struct {
 	time_t changed_at;
 	bool   downloaded;
 	int    downloaded_words; /* word_count when downloaded, to spot re-extracted articles */
+	bool   dl_failed;    /* the last download went wrong: others go first next time */
+	bool   images_done;  /* every image is here, or given up on */
+	int    image_tries;  /* syncs that tried and still have some missing */
 	bool   pinned;       /* keep regardless of the sync rule */
 	bool   excluded;     /* removed from the Kindle by hand: sync won't bring it back */
 	bool   in_rule;      /* matched the sync rule at the last sync */
@@ -38,6 +41,7 @@ typedef struct {
 	/* queued for the server */
 	bool   dirty;        /* progress */
 	bool   want_archive;
+	bool   archive_sent; /* archived in Readeck; only an unsent highlight still keeps it here */
 	bool   want_mark;    /* favourite change pending */
 	bool   mark_value;
 	char*  add_labels;   /* comma-separated, pending */
@@ -58,6 +62,8 @@ typedef struct {
 	int      incremental;    /* -1 unsupported by the server, 0 unknown, 1 works */
 	char     rule_key[300];  /* rule the cached state was built for; a change forces a full pull */
 	bool     server_oauth;  /* server advertises OAuth */
+	char     owner_server[512];  /* the server and account this library belongs to, "" = not known yet */
+	char     owner_account[128];
 	char     file[32];      /* metadata file in dir; "" = library.json (a background sync uses its own) */
 } rk_store;
 
@@ -73,6 +79,9 @@ void     store_close(rk_store* s);
 rk_item* store_find(rk_store* s, const char* id);
 rk_item* store_add(rk_store* s, const char* id);
 void     store_remove(rk_store* s, const char* id);      /* drops metadata + files */
+bool     store_remove_sent(rk_store* s, const char* id); /* store_remove, unless a highlight is unsent (false) */
+void     store_reset(rk_store* s);                      /* empty the library: it's for another server or account now */
+int      store_unsent(const rk_store* s);               /* articles with changes or highlights not sent yet */
 void     store_delete_files(rk_store* s, rk_item* it);  /* files only */
 void     store_sweep_partial(rk_store* s);              /* drop *.part downloads a killed sync left */
 void     store_article_path(const rk_store* s, const char* id, char* out, size_t n);
@@ -93,6 +102,7 @@ bool item_is_favourite(const rk_item* it);
 
 /* Highlights (Readeck annotations) */
 typedef struct {
+	char  key[64];         /* this highlight's name on the Kindle: never changes, unlike its place in the list */
 	char  id[64];          /* remote id, "" until pushed */
 	char  start_sel[256];
 	int   start_off;
@@ -111,10 +121,21 @@ typedef struct {
 	size_t        n, cap;
 } rk_highlights;
 
+/* The reader and a background sync (another process) both change an article's highlights file, so
+ * nobody writes back a list they loaded earlier. A change is applied to what's on disk, under a
+ * short lock (never held during network calls). */
+int  hl_put(const rk_store* s, const char* id, const rk_highlight* h, rk_highlights* now); /* a local add, edit or
+                                       * delete; now (optional) gets the file's new contents */
+int  hl_settle(const rk_store* s, const char* id, const rk_highlight* sent); /* the server took sent, as it was then */
+int  hl_lock(const rk_store* s);
+void hl_unlock(int lock);
+
 int  hl_load(const rk_store* s, const char* id, rk_highlights* out);
 int  hl_save(const rk_store* s, const char* id, const rk_highlights* h);
 void hl_free(rk_highlights* h);
 rk_highlight* hl_add(rk_highlights* h);
+rk_highlight* hl_find(rk_highlights* h, const char* key);
+rk_highlight* hl_new(rk_highlights* h); /* hl_add with a fresh key */
 bool hl_any_pending(const rk_store* s, const char* id);
 
 #endif

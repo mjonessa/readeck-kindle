@@ -61,6 +61,9 @@ typedef struct {
 	char      err_detail[1024];
 	bool      err_open;
 	time_t    synced_at;
+	time_t    sync_tried_at; /* last sync started, whether or not it worked */
+	bool      sync_failed;   /* ...and it didn't */
+	bool      sync_quiet;    /* running one started by itself on wake: being offline isn't worth a banner */
 	char      sync_msg[160]; /* background sync progress; "" when idle */
 	char      sync_note[120]; /* quiet note from the last sync, e.g. articles it couldn't download */
 
@@ -96,7 +99,9 @@ typedef struct {
 	int       srv_focus;   /* 0 server, 1 token */
 	bool      srv_use_token;
 	bool      kb_shift, kb_sym;
-	int       srv_stage;   /* 0 enter, 1 showing code, 2 done */
+	int       srv_stage;   /* 0 enter, 1 showing code, 2 done, 3 confirm: unsent changes for the old server */
+	char      srv_new_token[512]; /* stage 3: what we'd sign in with */
+	int       srv_unsent;
 	oauth_flow flow;
 	time_t    next_poll;
 	char      srv_msg[300];
@@ -142,7 +147,7 @@ enum {
 	/* device */
 	A_DV_BACK = 500, A_DV_SERVER, A_DV_CLEAR_IMG, A_DV_CLEAR_ALL, A_DV_SCHED, A_DV_EXIT, A_DV_WIFI, A_DV_UPDATE, A_DV_LOG, A_DV_RELAUNCH,
 	/* server */
-	A_SV_BACK = 600, A_SV_FOCUS, A_SV_CONNECT, A_SV_TOGGLE_TOKEN, A_SV_CANCEL, A_SV_KEY, A_SV_SIGNOUT,
+	A_SV_BACK = 600, A_SV_FOCUS, A_SV_CONNECT, A_SV_TOGGLE_TOKEN, A_SV_CANCEL, A_SV_KEY, A_SV_SIGNOUT, A_SV_SWITCH, A_SV_STAY,
 	/* reader */
 	A_RD_LIBRARY = 700, A_RD_CONTENTS, A_RD_TEXT, A_RD_LIGHT, A_RD_FINISH, A_RD_ARCHIVE, A_RD_SLIDER, A_RD_START,
 	A_TX_ROW, A_TX_DONE, A_FONT_PICK, A_FONT_BACK, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
@@ -157,6 +162,7 @@ void app_redraw(bool full);
 void app_refresh(bool full);
 void app_status(const char* msg);
 void app_sync(bool full);       /* full: in the background; false: push only, blocking (exit) */
+void app_sync_auto(void);       /* on wake: sync if the last one is old enough, without a fuss */
 bool app_syncing(void);
 void lib_draw_sync_line(void);
 void app_set_screen(screen_id s);
@@ -205,6 +211,7 @@ void reader_event(const in_event* ev);
 void reader_action(const hit* h, const in_event* ev);
 void reader_relayout(void);
 void reader_save(void);
+void reader_reload_highlights(void); /* a background sync may have changed them */
 void contents_draw(void);
 void contents_action(const hit* h);
 void end_draw(void);
