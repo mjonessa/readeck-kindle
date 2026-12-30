@@ -66,6 +66,7 @@ rk_item* store_add(rk_store* s, const char* id)
 	item_set_str(&it->title, "");
 	item_set_str(&it->site, "");
 	item_set_str(&it->url, "");
+	item_set_str(&it->authors, "");
 	return it;
 }
 
@@ -74,6 +75,7 @@ static void item_free(rk_item* it)
 	free(it->title);
 	free(it->site);
 	free(it->url);
+	free(it->authors);
 	free(it->add_labels);
 	free(it->del_labels);
 	for (int i = 0; i < it->nlabels; i++) free(it->labels[i]);
@@ -353,6 +355,8 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 		item_set_str(&it->title, json_str(j, "title", ""));
 		item_set_str(&it->site, json_str(j, "site", ""));
 		item_set_str(&it->url, json_str(j, "url", ""));
+		item_set_str(&it->authors, json_str(j, "authors", ""));
+		snprintf(it->published, sizeof(it->published), "%s", json_str(j, "published", ""));
 		snprintf(it->updated, sizeof(it->updated), "%s", json_str(j, "updated", ""));
 		snprintf(it->created, sizeof(it->created), "%s", json_str(j, "created", ""));
 		it->word_count       = (int) json_num(j, "word_count", 0);
@@ -417,6 +421,8 @@ int store_save(rk_store* s)
 		sb_puts(&b, ",\"title\":"); sb_json_str(&b, it->title);
 		sb_puts(&b, ",\"site\":"); sb_json_str(&b, it->site);
 		sb_puts(&b, ",\"url\":"); sb_json_str(&b, it->url);
+		sb_puts(&b, ",\"authors\":"); sb_json_str(&b, it->authors);
+		sb_puts(&b, ",\"published\":"); sb_json_str(&b, it->published);
 		sb_puts(&b, ",\"updated\":"); sb_json_str(&b, it->updated);
 		sb_puts(&b, ",\"created\":"); sb_json_str(&b, it->created);
 		sb_printf(&b, ",\"word_count\":%d,\"server_progress\":%d,\"server_marked\":%s,\"has_article\":%s",

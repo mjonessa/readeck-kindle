@@ -398,6 +398,8 @@ static void copy_meta(rk_item* d, const rk_item* s)
 	item_set_str(&d->title, s->title);
 	item_set_str(&d->site, s->site);
 	item_set_str(&d->url, s->url);
+	item_set_str(&d->authors, s->authors);
+	snprintf(d->published, sizeof(d->published), "%s", s->published);
 	snprintf(d->updated, sizeof(d->updated), "%s", s->updated);
 	snprintf(d->created, sizeof(d->created), "%s", s->created);
 	d->word_count       = s->word_count;

@@ -97,6 +97,8 @@ def seed(n):
             "has_article": True,
             "state": 0,
             "word_count": 400 + (i * 37) % 6000,
+            "authors": [["Jane Doe", "José Núñez"], ["Jane Doe"], []][i % 3],
+            **({"published": f"2025-{1 + i % 12:02d}-{1 + i % 28:02d}T08:30:00Z"} if i % 2 == 0 else {}),
         }
 
 

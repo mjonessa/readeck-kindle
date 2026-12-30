@@ -722,4 +722,22 @@ echo "$out" | grep -q "pushed=2 .*pending=0 .*ftp://a.example/three" || fail "sa
 [ "$("$CLI" "$N" list | grep -c "a.example")" = 2 ] || fail "the saved articles didn't come: $("$CLI" "$N" list)"
 runn | grep -q "pushed=0 " || fail "links were sent again"
 
+echo "40. authors and publication dates, also for a library from before they were kept"
+fresh "rule = newest
+rule_count = 5"
+runn >/dev/null
+item() { python3 -c "import json,sys; print([tuple(i[k] for k in sys.argv[3:]) for i in json.load(open(sys.argv[1]))['items'] if i['id']==sys.argv[2]][0])" "$N/data/library.json" "$@"; }
+[ "$(item bm117 authors published)" = "('Jane Doe, José Núñez', '')" ] || fail "authors: $(item bm117 authors published)"
+[ "$(item bm118 authors published)" = "('Jane Doe', '2025-11-07')" ] || fail "published: $(item bm118 authors published)"
+[ "$("$CLI" "$N" find nunez | cut -f1)" = "bm117" ] || fail "searching for an author"
+python3 - "$N/data/library.json" <<'P'
+import json,sys
+d=json.load(open(sys.argv[1]))
+d["rule_key"]=d["rule_key"].rsplit("|",1)[0]
+for i in d["items"]: del i["authors"], i["published"]
+json.dump(d,open(sys.argv[1],"w"))
+P
+runn >/dev/null
+[ "$(item bm118 authors published)" = "('Jane Doe', '2025-11-07')" ] || fail "an older library didn't get them"
+
 echo "all sync tests passed"

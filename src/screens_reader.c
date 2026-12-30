@@ -156,6 +156,17 @@ void reader_reload_highlights(void)
 	use_highlights(&now);
 }
 
+/* "Jane Doe · example.org · 31 March 2026": what's known of it */
+static void byline(const rk_item* it, sbuf* out)
+{
+	static const char* M[] = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" };
+	int                y = 0, m = 0, d = 0;
+	if (strcasecmp(it->authors, it->site) && strlen(it->authors) < 250) sb_puts(out, it->authors); /* longer is no byline */
+	if (it->site[0]) sb_printf(out, "%s%s", out->len ? " \xC2\xB7 " : "", it->site);
+	if (sscanf(it->published, "%d-%d-%d", &y, &m, &d) == 3 && m >= 1 && m <= 12 && y > 1)
+		sb_printf(out, "%s%d %s %d", out->len ? " \xC2\xB7 " : "", d, M[m - 1], y);
+}
+
 void reader_open(rk_item* it)
 {
 	char path[1200];
@@ -176,7 +187,11 @@ void reader_open(rk_item* it)
 	ts_free(&A.L);
 	hl_free(&A.hl);
 	doc_add(&A.d, B_TITLE, 0, it->title, strlen(it->title));
-	if (it->site[0]) doc_add(&A.d, B_META, 0, it->site, strlen(it->site));
+	sbuf by;
+	sb_init(&by);
+	byline(it, &by);
+	if (by.len) doc_add(&A.d, B_META, 0, by.s, by.len);
+	sb_free(&by);
 	html_to_doc(html, &A.d);
 	free(html);
 	store_image_dir(&A.st, it->id, A.img_dir, sizeof(A.img_dir));

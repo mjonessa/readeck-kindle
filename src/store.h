@@ -14,6 +14,8 @@ typedef struct {
 	char*  title;
 	char*  site;
 	char*  url;
+	char*  authors;          /* "A, B" */
+	char   published[12];    /* 2026-03-31, "" when Readeck doesn't know */
 	char   updated[40];
 	char   created[40];
 	int    word_count;

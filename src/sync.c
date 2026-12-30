@@ -369,6 +369,17 @@ static rk_item* apply_remote(rk_store* st, const jval* b, int* added)
 	if (!site || !*site) site = json_str(b, "site", "");
 	item_set_str(&it->site, site);
 	item_set_str(&it->url, json_str(b, "url", ""));
+	sbuf  who;
+	sb_init(&who);
+	jval* au = json_get(b, "authors");
+	for (jval* a = au && au->type == J_ARR ? au->child : NULL; a; a = a->next)
+		if (a->type == J_STR && *a->str) {
+			if (who.len) sb_puts(&who, ", ");
+			sb_puts(&who, a->str);
+		}
+	item_set_str(&it->authors, who.s ? who.s : "");
+	sb_free(&who);
+	snprintf(it->published, sizeof(it->published), "%.10s", json_str(b, "published", ""));
 	snprintf(it->updated, sizeof(it->updated), "%s", json_str(b, "updated", ""));
 	snprintf(it->created, sizeof(it->created), "%s", json_str(b, "created", ""));
 	jval* labs = json_get(b, "labels");
@@ -1260,6 +1271,7 @@ int sync_run(const rk_config* cfg, rk_store* st, const char* tmp_dir, sync_statu
 	char key[300];
 	rule_summary(cfg, key, sizeof(key));
 	strncat(key, cfg->rule_collection, sizeof(key) - strlen(key) - 1);
+	strncat(key, "|2", sizeof(key) - strlen(key) - 1); /* raise it when apply_remote keeps something new: everything is read again once */
 	bool force_full = strcmp(key, st->rule_key) != 0;
 	rc = collect(&c);
 	if (rc == 0) rc = pull(&c, force_full);
