@@ -7,6 +7,9 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 ## Runtime
 - **Launcher** (`bin/readeck.sh`): detaches from KUAL, then pauses the stock UI. By default it SIGSTOPs the window manager, `awesome`, as KOReader does on FW 5.x. It doesn't pause the framework (`cvm`): powerd asks it before sleeping, so a stopped `cvm` makes the Kindle ignore the power button. It also stops the `statusbar` job (FW 5.16+ draws the clock over us otherwise) and records that in a file, so whichever launcher exits last restarts it, even across a Relaunch into a newer launcher. `framework_mode = stop` stops and restarts `lab126_gui` instead.
 - **Input**: the touchscreen and page keys are grabbed. A device with `KEY_POWER` is never grabbed: grabbing it hides the power button from powerd. Sleep and wake come from `lipc-wait-event com.lab126.powerd`. The accelerometer (Oasis 3: `bma_interrupt`) is grabbed too: EV_ABS/ABS_PRESSURE carries an orientation code, measured on the device as 15 upright (page buttons on the right), 17 buttons at the bottom, 16 upside down, 18 buttons at the top. Without the grab, the paused stock UI's Xorg still reads it and turns and repaints its own toolbar (the search bar) over ours.
+- **Touch events are queued**: one `read()` can hold several gestures' worth of events when the screen was busy repainting. `input_wait` returns one gesture at a time and keeps the rest, joins drags, and turns repeated taps from one read into a single tap.
+- **While the sleep screen is up** (`A.asleep`) nothing else draws. A sync that ends then shows on waking.
+- **Wi-Fi**: `app_wifi()` remembers if it was us who turned it on, and `app_wifi_done()` turns it off again (if that's the setting) on leaving Browse or the Server screen, after a sync, and at exit.
 - **Rotation**: `gfx_set_turn()` asks FBInk for a quarter turn, reads back the rotation the driver reports, and tries the other quarters until the reported turn matches the one wanted (drivers number them differently). Touch mapping and the page-key order follow the reported turn. Fixed landscape keeps the original behaviour: portrait + 3 in the driver's numbering.
 - **Fonts**: the interface is always DejaVu (Sans when that's the font choice, else Serif), plus DejaVu Sans Mono for code; Serif lacks ★☆✓⌫, so the UI draws those with the mono face. Article text (`TX_BODY`, set by the typesetter on everything but code) uses a separate FBInk font set: the chosen DejaVu face, "My fonts", or one of the Kindle's families from `/usr/java/lib/fonts`, loaded in place and never shipped. They stay out of the interface because they lack symbols it draws (none has ⇧⌫; Palatino, Baskerville and OpenDyslexic lack ▾★☆✓).
 - **Runs vs boxes**: the layout adds up whole-pixel word widths, but an unjustified line is drawn one run (same-style words) at a time, each as one string at the font's exact sub-pixel advances. Left alone, a run ends a few pixels from where its boxes say and squeezes or widens the gap before the next run (an italic word, a link). So on lines with more than one run, the typesetter measures each run as drawn and moves what follows to match, spreading the boxes inside the run so highlights and taps stay under their words (`align_runs`). One-style lines need no extra measuring. The same rounding can still let a long line run a few pixels into the right margin.
@@ -15,13 +18,14 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 ## HTTP
 - The device's curl does the HTTP, with its config on stdin: the token never appears in the process list. TLS and CA handling stay out of our binary.
 - Each request writes to `<dest>.part` and renames it on success, so a failed download never replaces a good article. On Linux, curl gets `PR_SET_PDEATHSIG`: if we're killed mid-download, curl dies too instead of finishing into a file nobody owns. A sync also deletes leftover `*.part` files when it starts.
-- Captured headers: `Total-Count` (paging) and `Bookmark-Id` (saving a link). Curl exit codes become plain-language errors.
+- Captured headers: `Total-Count` (paging), `Bookmark-Id` (saving a link) and `Date` (the server's clock, for `since`). Curl exit codes become plain-language errors.
 - **The token goes only to the server's own origin** (scheme, host and port, parsed; an address that doesn't parse cleanly never matches). Requests with the token don't use curl's `-L`: `http_request` follows up to 5 redirects itself and drops the token when one leaves the origin. The exception is http on port 80 redirecting to https on 443 on the same host. Only GETs are followed to another origin.
 - `http_unreachable()` separates "the server can't be reached" from "this one request died" (timeout, dropped connection).
 
 ## Library and locking
 - `data/library.json` holds metadata and local state; articles are in `data/articles/<id>.html`, images in `data/img/<id>/`, highlights in `data/hl/<id>.json`.
-- Saves are atomic (temp file, fsync, rename) and keep the previous copy as `library.json.bak`. An unreadable library (cut short by a hard restart) is set aside as `.bad` and the backup is loaded.
+- Saves are atomic (temp file, fsync, rename) and keep the previous copy as `library.json.bak`. An unreadable library (cut short by a hard restart) is set aside as `.bad` and the backup is loaded. If a save fails (disk full), the previous file goes back in place. `data/token` is written only when it changes, also atomically.
+- **The article on screen** is named in `data/.open`. A sync leaves its files alone, and keeps it for one more sync if it was archived elsewhere (`archive_sent`). If it was deleted in Readeck, its files go when it's closed.
 - **One writer at a time**: `store_lock()` takes `flock` on `data/.lock`. The app holds it for its whole run. `rk-cli` (KUAL "Sync in background", the background-sync helper) takes it for each command: `sync` skips if it can't (`rc=-3 busy`), other commands wait up to 30 s. The app waits for a running `rk-cli` sync at startup (up to 10 min, with a message) rather than load a library that's about to be replaced. The app's own background sync is a forked child, so it shares the app's lock.
 - **Highlight files have their own short lock**, `data/hl/.lock`, because the reader and the sync child both write them. Each highlight has a local `key`, and every change is applied to the file on disk by key (`hl_put`, `hl_settle`) instead of writing back a copy held in memory. Files from older versions get keys when they're read. The reader reloads its copy when a background sync ends.
 - **Owner**: `library.json` records the server and account it belongs to (`owner_server`, `owner_account`). Before anything is pushed or pulled, `check_library` compares them. If only the address or the name changed, it asks the server for up to 50 of our article ids: if they're there, it's the same Readeck and the library is kept. Otherwise the library is reset and pulled in full, unless it has unsent changes: then the sync refuses (`rc=-2`) until the switch is confirmed on the Server screen. Libraries from older versions are adopted the same way.
@@ -30,18 +34,19 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 1. push: progress, archive, favourite, labels, highlights;
 2. collection (optional): read the chosen Readeck collection's filters and list its members;
 3. pull:
-   - incremental via `GET /api/bookmarks/sync?since=` (updates fetched by id in chunks of 50, deletes applied);
-   - full pull of all unarchived metadata when there's no `since`, the server lacks the route (404/405 → remembered), or the last full pull is over 7 days old;
+   - incremental via `GET /api/bookmarks/sync?since=` (updates fetched by id in chunks of 50, deletes applied). `since` is the server's own time (its `Date` header) less 2 minutes, so a wrong Kindle clock doesn't miss changes;
+   - full pull of all unarchived metadata when there's no `since`, the server lacks the route (404/405 → remembered), the route failed this once (any other error, not remembered), or the last full pull is over 7 days old;
 4. rule: keep = rule pick (from the collection's members if one is set) ∪ pinned ∪ in progress ∪ pending changes, minus anything excluded by hand;
 5. fetch: HTML, images and annotations.
    - A dropped connection fails only that article. After 3 in a row the sync asks `/api/info` whether the server is still there and stops if it isn't; after 10 in one sync the rest wait for the next. Articles that failed last time go last.
+   - Highlights of articles that changed in Readeck are marked `hl_stale` until they've been fetched, so a failure is made up at the next sync.
    - Missing images are counted per article (`images_done`, `image_tries`) and retried for 10 syncs, or 3 if every one was a 4xx.
 
 - Local changes win over older server values.
 - A highlight is saved as sent as soon as Readeck accepts it, so a sync that dies later doesn't send it twice. An archived article with an unsent highlight is archived in Readeck but kept here (`archive_sent`) until the highlight goes. A bookmark deleted in Readeck is still dropped, with its highlights.
 - Sync on open runs only if the last sync is older than `sync_open_after_min` (default 60). Sync on wake (`app_sync_auto`) uses the same rule, after the page is redrawn. When it can't reach the server it leaves a status note, no banner, and the next try on wake waits for `sync_open_after_min` or 15 minutes, whichever is longer.
 - Re-download (`sync_fetch_one` with `refresh`) replaces the article only once the new copy has arrived, and removes images it no longer uses.
-- **In the app**, a full sync runs in a forked child with a copy of the library. The child saves `library.sync.json` and reports progress down a pipe. The parent then loads that, re-applies whatever the reader changed meanwhile (compared against a snapshot taken at fork), and swaps it in.
+- **In the app**, a full sync runs in a forked child with a copy of the library. The child saves `library.sync.json` and reports progress down a pipe. The parent then loads that, re-applies whatever the reader changed meanwhile (field by field, compared against a snapshot taken at fork), and swaps it in.
 
 ## Typesetting
 - Our own, on top of FBInk.
@@ -53,6 +58,7 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 ## Highlights
 - Stored with Readeck selectors. The HTML parser keeps the element path (`section/p[7]`) and the DOM text offset (UTF-16 units) for each byte, so a selection maps to `start_selector`/`start_offset`.
 - Matching treats `p` and `p[1]` as equal.
+- Soft hyphens and zero-width characters aren't drawn but still count in the offset. List markers are drawn but don't count. A collapsed space has the offset of the first whitespace character, so a highlight ends with its last word.
 - Colours are yellow/red/blue/green as grey patterns, plus "Line" (Readeck's `none`), which is drawn as an underline only.
 
 ## Sign-in and the phone setup page
@@ -68,7 +74,7 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 
 ## Updates
 - **Check for update** reads the repo's latest GitHub release. It only installs a newer version (numeric compare; "dev" builds take any release). It needs both `readeck-kindle.zip` and `readeck-kindle.sha256`, and installs only if the SHA-256 matches. The checksum file's name mustn't contain ".zip": v0.5.0 and older install the last asset whose name does.
-- `bin/apply-update.sh` unpacks to a staging folder and checks it's a Readeck build. It copies the current version to `.previous/` and removes files the new version doesn't ship, then copies the new one in. `data/`, `config.ini` and `fonts/own/` are never touched. The running binary and launcher are staged as `*.new`, which the launcher swaps in on exit or on **Relaunch**. If the copy fails, `.previous/` is put back.
+- `bin/apply-update.sh` unpacks to a staging folder and checks it's a Readeck build. It copies the current version to `.previous/` and removes files the new version doesn't ship, then copies the new one in. `data/`, `config.ini` and `fonts/own/` are never touched. The running binary and launcher are staged as `*.new`, which the launcher swaps in on exit or on **Relaunch**. If the copy fails, `.previous/` is put back; if making `.previous/` fails, it's removed and nothing is installed.
 - KUAL **Undo last update** (`bin/rollback.sh`) restores `.previous/`. It runs from a copy in `/tmp`, because it replaces itself.
 
 ## Background sync (experimental)
@@ -95,6 +101,7 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
   - a broken `library.json`;
   - the library lock;
   - a sync killed halfway;
+  - passing server errors, long ids, clocks that disagree, a library that can't be saved, and the article on screen;
   - the token staying on the server's origin, redirects included;
   - an article whose connection drops, and images that fail and come back;
   - highlights made during a sync, and ones Readeck refuses;

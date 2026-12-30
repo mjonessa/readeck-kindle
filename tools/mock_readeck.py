@@ -15,11 +15,13 @@ Test helpers: GET /_state, POST /_set {id: fields|null}, POST /_approve, GET /_l
               POST /_delay {"article": seconds, "annotation": seconds} (slow article downloads, for
               interrupting a sync; slow highlight creation, for highlighting during one)
               POST /_fail {"annotation": 500, "image": 503} (answer these with an error; 0 = work again)
+              also "sync", "list" (bookmark lists) and "annotations" (reading an article's highlights)
               GET /_images: every image request, as [path, Authorization header or ""]
               Bookmark fields starting with _ change how its article is served: _article_status (an
               error code), _article_drop (close the connection), _html (its text)
               /img/redirect/<url> redirects there
-Environment: MOCK_NO_SYNC=1 (no /api/bookmarks/sync), MOCK_USER (account name), MOCK_IDS (id prefix)
+Environment: MOCK_NO_SYNC=1 (no /api/bookmarks/sync), MOCK_USER (account name), MOCK_IDS (id prefix),
+             MOCK_CLOCK (seconds the server's clock is ahead, or behind if negative)
 """
 import base64
 import datetime
@@ -47,14 +49,15 @@ COLLECTIONS = {
 NO_SYNC_ROUTE = os.environ.get("MOCK_NO_SYNC") == "1"
 STATS = {"list_calls": 0, "sync_calls": 0}
 DELAY = {"article": 0.0, "annotation": 0.0}
-FAIL = {"annotation": 0, "image": 0}
+FAIL = {"annotation": 0, "image": 0, "sync": 0, "list": 0, "annotations": 0}
 IMAGES = []
 USER = os.environ.get("MOCK_USER", "jonesy")
 IDS = os.environ.get("MOCK_IDS", "bm")
+CLOCK = float(os.environ.get("MOCK_CLOCK", "0"))
 
 
 def now_iso():
-    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    return datetime.datetime.fromtimestamp(time.time() + CLOCK, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def parse_iso(t):
@@ -106,6 +109,9 @@ a <a href="#">link</a>, <code>inline_code()</code> and an entity &mdash; plus &#
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    def date_time_string(self, timestamp=None):  # the Date header
+        return super().date_time_string(time.time() + CLOCK if timestamp is None else timestamp)
 
     def _body(self):
         n = int(self.headers.get("Content-Length", 0))
@@ -162,6 +168,8 @@ class H(BaseHTTPRequestHandler):
             if NO_SYNC_ROUTE:
                 return self._send(404, {"status": 404})
             STATS["sync_calls"] += 1
+            if FAIL["sync"]:
+                return self._send(FAIL["sync"], {"status": FAIL["sync"]})
             q = parse_qs(u.query)
             since = parse_iso(q["since"][0]) if "since" in q else None
             out = []
@@ -183,6 +191,8 @@ class H(BaseHTTPRequestHandler):
             q = parse_qs(u.query)
             if "id" not in q:
                 STATS["list_calls"] += 1
+            if FAIL["list"]:
+                return self._send(FAIL["list"], {"status": FAIL["list"]})
             items = list(BOOKMARKS.values())
             if "id" in q:
                 items = [b for b in items if b["id"] in q["id"]]
@@ -217,6 +227,8 @@ class H(BaseHTTPRequestHandler):
                     time.sleep(DELAY["article"])
                 return self._send(200, b.get("_html", ARTICLE).encode(), "text/html; charset=utf-8")
             if p[3] == "annotations":
+                if FAIL["annotations"]:
+                    return self._send(FAIL["annotations"], {"status": FAIL["annotations"]})
                 return self._send(200, list(ANNOTATIONS.get(p[2], {}).values()))
         self._send(404, {"status": 404})
 

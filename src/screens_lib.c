@@ -75,7 +75,42 @@ int lib_build_visible(void)
 	}
 	if (!shuffle_key) shuffle_key = (long) time(NULL);
 	qsort(A.vis, A.nvis, sizeof(size_t), cmp_items);
+	A.hl_unsent = false;
+	for (size_t i = 0; i < A.st.count && !A.hl_unsent; i++) A.hl_unsent = hl_any_pending(&A.st, A.st.items[i].id);
 	return (int) A.nvis;
+}
+
+/* The article itself may have dropped out of the list by now (finished, archived, filtered), so go
+ * by where it would be. Past the end, start again from the top. */
+rk_item* lib_next_unread(const char* id)
+{
+	lib_build_visible();
+	rk_item* cur  = store_find(&A.st, id);
+	size_t   ci   = cur ? (size_t) (cur - A.st.items) : 0;
+	rk_item* first = NULL;
+	for (size_t i = 0; i < A.nvis; i++) {
+		rk_item* n = &A.st.items[A.vis[i]];
+		if (n == cur || n->progress >= 100) continue;
+		if (!cur || cmp_items(&A.vis[i], &ci) > 0) return n;
+		if (!first) first = n;
+	}
+	return first;
+}
+
+/* "14:32", "yesterday 14:32" or "28 Dec": when the last sync that worked was, whoever ran it */
+static void synced_when(char* out, size_t n)
+{
+	out[0] = '\0';
+	if (!A.st.last_sync_at) return;
+	time_t    at = (time_t) A.st.last_sync_at, now = time(NULL), day = now - 86400;
+	struct tm t  = *localtime(&at), today = *localtime(&now), yest = *localtime(&day);
+	if (t.tm_year == today.tm_year && t.tm_yday == today.tm_yday) strftime(out, n, "%H:%M", &t);
+	else if (t.tm_year == yest.tm_year && t.tm_yday == yest.tm_yday) strftime(out, n, "yesterday %H:%M", &t);
+	else {
+		char iso[16];
+		strftime(iso, sizeof(iso), "%Y-%m-%d", &t);
+		date_short(iso, out, n);
+	}
 }
 
 static int count_where(int f)
@@ -172,7 +207,7 @@ static int sync_line_y = -1;
 /* background sync progress: repaint just the status line, not the whole page */
 void lib_draw_sync_line(void)
 {
-	if (sync_line_y < 0) return;
+	if (sync_line_y < 0 || A.asleep) return;
 	if (!A.sync_msg[0]) { app_redraw(false); return; }
 	int h = S(26);
 	gfx_fill(S(28), sync_line_y - S(2), G.W - S(200), h, 0xFF);
@@ -199,10 +234,13 @@ void lib_draw(void)
 	/* status line */
 	char rule[160], info[300], clk[16], bat[16], right[48];
 	rule_summary(&A.cfg, rule, sizeof(rule));
-	int pend = 0;
+	int pend = A.hl_unsent;
+	char when[32];
+	synced_when(when, sizeof(when));
 	for (size_t i = 0; i < A.st.count; i++) pend += item_pending(&A.st.items[i]);
-	snprintf(info, sizeof(info), "%d on Kindle \xC2\xB7 %s%s%s%s%s%s", count_where(0), rule,
-	         A.st.last_sync ? " \xC2\xB7 synced " : "", A.st.last_sync ? A.st.last_sync : "",
+	bool more = pend || A.sync_note[0]; /* no room for the rule as well, and these matter more */
+	snprintf(info, sizeof(info), "%d on Kindle%s%s%s%s%s%s%s", count_where(0), more ? "" : " \xC2\xB7 ", more ? "" : rule,
+	         when[0] ? " \xC2\xB7 synced " : "", when,
 	         pend ? " \xC2\xB7 changes waiting" : "", A.sync_note[0] ? " \xC2\xB7 " : "", A.sync_note);
 	app_clock(clk, sizeof(clk));
 	app_battery(bat, sizeof(bat));
@@ -606,11 +644,10 @@ void browse_open(void)
 {
 	if (A.screen != SCR_BROWSE) { A.prev_screen = A.screen; A.screen = SCR_BROWSE; A.ov = OV_NONE; }
 	app_status("Asking Readeck\xE2\x80\xA6");
-	bool on = false;
 	A.br_msg[0] = '\0';
 	json_free(A.br_items);
 	A.br_items = NULL;
-	if (!dev_wifi_ensure(30, &on, app_status)) {
+	if (!app_wifi()) {
 		snprintf(A.br_msg, sizeof(A.br_msg), "Wi-Fi isn't connected. Browse needs a connection to your server.");
 	} else {
 		api_ctx a;
@@ -644,7 +681,7 @@ static void input_draw(void)
 	gfx_frame(S(20), y + S(60), G.W - S(40), S(56), S(2), 0x00);
 	char t[640];
 	snprintf(t, sizeof(t), "%s|", A.input);
-	gfx_text(S(32), y + S(60) + (S(56) - S(17)) / 2, G.W - S(64), t, 0, S(17), AL_LEFT);
+	gfx_text(S(32), y + S(60) + (S(56) - S(17)) / 2, G.W - S(64), ui_tail(t, G.W - S(64), 0, S(17)), 0, S(17), AL_LEFT);
 	gfx_text(S(20), y + S(126), G.W - S(40),
 	         link ? "Readeck fetches the page; the Kindle downloads and pins it once it's ready."
 	              : "Searches titles, text, sites and labels on the server.",
@@ -654,7 +691,7 @@ static void input_draw(void)
 
 static bool looks_like_url(const char* u)
 {
-	return (!strncmp(u, "http://", 7) && u[7]) || (!strncmp(u, "https://", 8) && u[8]);
+	return (!strncasecmp(u, "http://", 7) && u[7]) || (!strncasecmp(u, "https://", 8) && u[8]);
 }
 
 /* POST the link, give Readeck a moment to extract it, then download and pin it like "Get". If it's
@@ -666,8 +703,7 @@ static void save_link(const char* url)
 	if (!strstr(u, "://")) snprintf(u, sizeof(u), "https://%s", url); /* typed "example.com/x" */
 	if (!looks_like_url(u)) { snprintf(A.status, sizeof(A.status), "That doesn't look like a web address."); return; }
 	app_status("Saving to Readeck\xE2\x80\xA6");
-	bool on = false;
-	if (!dev_wifi_ensure(30, &on, app_status)) { snprintf(A.status, sizeof(A.status), "Wi-Fi isn't connected."); return; }
+	if (!app_wifi()) { snprintf(A.status, sizeof(A.status), "Wi-Fi isn't connected."); return; }
 	api_ctx a;
 	api_init(&a, &A.cfg, A.tmp);
 	char id[64] = "";
@@ -771,10 +807,12 @@ void browse_draw(void)
 		ui_hline(S(24), ry + rh - 1, G.W - S(48), 1, 0xBB);
 	}
 	int fy = G.H - S(60);
-	if (A.br_items && missing) {
+	bool more = A.br_items && missing, said = A.status[0] && A.screen == SCR_BROWSE;
+	if (more) {
 		char m[64];
 		snprintf(m, sizeof(m), "%d not on the Kindle yet", missing);
-		gfx_text(S(24), fy - S(54), G.W / 2, m, 0, S(14), AL_LEFT);
+		if (said) gfx_text_box(S(24), fy - S(62), G.W - S(48) - S(206), S(56), A.status, TX_ITALIC, S(13), false, false);
+		else gfx_text(S(24), fy - S(54), G.W / 2, m, 0, S(14), AL_LEFT);
 		ui_button(G.W - S(24) - S(190), fy - S(62), S(190), S(48), "Get whole page", BTN_OUTLINE, S(15), A_BR_GET_PAGE, 0);
 	}
 	ui_hline(0, fy, G.W, S(2), 0x00);
@@ -787,11 +825,12 @@ void browse_draw(void)
 	gfx_text(G.W * 3 / 4, fy + (S(60) - S(24)) / 2, G.W / 4, "\xE2\x80\xBA", 0, S(24), AL_CENTER);
 	ui_hit(0, fy, G.W / 3, S(60), A_BR_PREV, 0);
 	ui_hit(G.W * 2 / 3, fy, G.W / 3, S(60), A_BR_NEXT, 0);
-	if (A.status[0] && A.screen == SCR_BROWSE) gfx_text(S(24), fy - S(24), G.W - S(48), A.status, TX_ITALIC, S(13), AL_LEFT);
+	if (said && !more) gfx_text(S(24), fy - S(24), G.W - S(48), A.status, TX_ITALIC, S(13), AL_LEFT);
 	if (A.ov == OV_INPUT) input_draw();
 }
 
-static void br_get(jval* b)
+/* Get an article, or take it off again. false: it didn't come, and err says why */
+static bool br_get(jval* b, char* err, size_t errn)
 {
 	const char* id = json_str(b, "id", "");
 	rk_item*    it = store_find(&A.st, id);
@@ -801,14 +840,19 @@ static void br_get(jval* b)
 		it->excluded = true;
 		store_delete_files(&A.st, it);
 		snprintf(A.status, sizeof(A.status), "Removed from the Kindle. It stays in Readeck.");
-		return;
+		return true;
 	}
 	char line[200];
 	snprintf(line, sizeof(line), "Downloading \xE2\x80\x9C%.60s\xE2\x80\x9D\xE2\x80\xA6", json_str(b, "title", ""));
 	app_status(line);
-	char err[256] = "";
-	if (sync_fetch_one(&A.cfg, &A.st, A.tmp, id, false, err, sizeof(err))) snprintf(A.status, sizeof(A.status), "Couldn't get it: %s", err);
-	else snprintf(A.status, sizeof(A.status), "On the Kindle and pinned.");
+	err[0] = '\0';
+	if (!app_wifi()) snprintf(err, errn, "Wi-Fi isn't connected.");
+	else if (!sync_fetch_one(&A.cfg, &A.st, A.tmp, id, false, err, errn)) {
+		snprintf(A.status, sizeof(A.status), "On the Kindle and pinned.");
+		return true;
+	}
+	snprintf(A.status, sizeof(A.status), "Couldn't get it: %s", err);
+	return false;
 }
 
 void browse_action(const hit* h)
@@ -859,6 +903,7 @@ void browse_action(const hit* h)
 		A.br_items  = NULL;
 		A.status[0] = 0;
 		app_set_screen(SCR_LIBRARY);
+		app_wifi_done();
 		return;
 	case A_BR_TAB: A.br_tab = h->arg; A.br_offset = 0; browse_open(); return;
 	case A_BR_SORT: A.br_oldest = !A.br_oldest; A.br_offset = 0; browse_open(); return;
@@ -869,22 +914,29 @@ void browse_action(const hit* h)
 	case A_BR_NEXT: if (A.br_total < 0 || A.br_offset + per < A.br_total) { A.br_offset += per; browse_open(); } return;
 	case A_BR_GET: {
 		if (busy_syncing()) return;
-		int i = 0;
+		int  i = 0;
+		char err[256];
 		for (jval* b = A.br_items ? A.br_items->child : NULL; b; b = b->next, i++)
-			if (i == h->arg) br_get(b);
+			if (i == h->arg) br_get(b, err, sizeof(err));
 		store_save(&A.st);
 		app_redraw(false);
 		return;
 	}
 	case A_BR_GET_PAGE: {
 		if (busy_syncing()) return;
-		int ok = 0;
+		int  ok = 0, bad = 0, row = 0;
+		char err[256] = "", why[256] = "";
 		for (jval* b = A.br_items ? A.br_items->child : NULL; b; b = b->next) {
 			if (id_on_kindle(json_str(b, "id", ""))) continue;
-			br_get(b);
-			ok++;
+			if (row >= 3) { bad++; continue; } /* three in a row: the connection's gone, don't wait for each */
+			if (br_get(b, err, sizeof(err))) { ok++; row = 0; }
+			else {
+				if (!bad++) snprintf(why, sizeof(why), "%s", err);
+				row++;
+			}
 		}
-		snprintf(A.status, sizeof(A.status), "%d article%s downloaded and pinned.", ok, ok == 1 ? "" : "s");
+		if (!bad) snprintf(A.status, sizeof(A.status), "%d article%s downloaded and pinned.", ok, ok == 1 ? "" : "s");
+		else snprintf(A.status, sizeof(A.status), "%d downloaded and pinned, %d didn't come: %s", ok, bad, why);
 		store_save(&A.st);
 		app_redraw(false);
 		return;

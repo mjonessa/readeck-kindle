@@ -54,6 +54,8 @@ typedef struct {
 	bool      running;
 	int       partials;
 	bool      woke;
+	bool      asleep;     /* the sleep screen is up: nothing draws over it */
+	bool      wifi_ours;  /* we turned Wi-Fi on for something other than a sync, and it's still on */
 
 	/* status */
 	char      status[200];
@@ -73,6 +75,7 @@ typedef struct {
 	size_t    lib_page;
 	size_t*   vis;
 	size_t    nvis;
+	bool      hl_unsent;   /* some highlight is waiting to go up */
 	char      item_id[64]; /* item for OV_ITEM / labels */
 	int       label_for;
 	size_t    label_page;
@@ -117,10 +120,10 @@ typedef struct {
 	char      img_dir[1200];
 	rk_highlights hl;
 	bool      selecting;
-	uint32_t  sel_b0, sel_o0, sel_b1, sel_o1, anchor_b, anchor_o;
+	uint32_t  sel_b0, sel_o0, sel_b1, sel_o1, anchor_b, anchor_o, anchor_e; /* anchor: the word held first */
 	long      sel_hl;      /* existing highlight being edited, -1 = new */
 	char      sel_color[16];
-	char      note[600];
+	char      note[4096];
 	int       contents_tab;
 	size_t    contents_page;
 	bool      came_from_end;
@@ -164,6 +167,8 @@ void app_status(const char* msg);
 void app_sync(bool full);       /* full: in the background; false: push only, blocking (exit) */
 void app_sync_auto(void);       /* on wake: sync if the last one is old enough, without a fuss */
 bool app_syncing(void);
+bool app_wifi(void);            /* make sure Wi-Fi is on, remembering if that was us... */
+void app_wifi_done(void);       /* ...so it can go off again (if that's the setting) */
 void lib_draw_sync_line(void);
 void app_set_screen(screen_id s);
 void app_save_settings(void);
@@ -187,6 +192,7 @@ void label_pick_draw(void);
 void label_pick_action(const hit* h);
 void log_draw(void);
 int  lib_build_visible(void);
+rk_item* lib_next_unread(const char* id); /* what follows this article in the library, NULL if nothing's left */
 
 /* screens_settings.c */
 void ss_draw(void);

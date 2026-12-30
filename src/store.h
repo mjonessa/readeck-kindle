@@ -32,6 +32,7 @@ typedef struct {
 	bool   dl_failed;    /* the last download went wrong: others go first next time */
 	bool   images_done;  /* every image is here, or given up on */
 	int    image_tries;  /* syncs that tried and still have some missing */
+	bool   hl_stale;     /* changed in Readeck, and its highlights haven't been fetched since */
 	bool   pinned;       /* keep regardless of the sync rule */
 	bool   excluded;     /* removed from the Kindle by hand: sync won't bring it back */
 	bool   in_rule;      /* matched the sync rule at the last sync */
@@ -52,7 +53,6 @@ typedef struct {
 	char     dir[1024];
 	rk_item* items;
 	size_t   count, cap;
-	char*    last_sync;     /* human-readable */
 	long     shuffle_seed;
 	int      shuffle_day;   /* days since epoch of the last reshuffle */
 	char*    server_version;
@@ -79,10 +79,13 @@ void     store_close(rk_store* s);
 rk_item* store_find(rk_store* s, const char* id);
 rk_item* store_add(rk_store* s, const char* id);
 void     store_remove(rk_store* s, const char* id);      /* drops metadata + files */
-bool     store_remove_sent(rk_store* s, const char* id); /* store_remove, unless a highlight is unsent (false) */
+bool     store_remove_sent(rk_store* s, const char* id); /* store_remove, unless it is on screen or a highlight is unsent (false) */
 void     store_reset(rk_store* s);                      /* empty the library: it's for another server or account now */
 int      store_unsent(const rk_store* s);               /* articles with changes or highlights not sent yet */
 void     store_delete_files(rk_store* s, rk_item* it);  /* files only */
+/* The article on screen (NULL: none). A background sync leaves its files be until it's closed. */
+void     store_set_open(rk_store* s, const char* id);
+bool     store_is_open(const rk_store* s, const char* id);
 void     store_sweep_partial(rk_store* s);              /* drop *.part downloads a killed sync left */
 void     store_article_path(const rk_store* s, const char* id, char* out, size_t n);
 void     store_image_dir(const rk_store* s, const char* id, char* out, size_t n);

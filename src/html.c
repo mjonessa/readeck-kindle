@@ -144,11 +144,13 @@ typedef struct {
 	bool       ol[8];
 	bool       in_li, in_caption;
 	bool       space_pending;
+	uint32_t   space_raw;   /* where that space is, so a highlight ends with the word, not after the space */
 	int        bold, italic, mono, link;
 
 	uint32_t   raw; /* global DOM text offset (UTF-16 units) */
 	frame      st[MAX_DEPTH];
-	int        depth;
+	int        depth, over; /* over: elements open beyond MAX_DEPTH, not in st */
+	char       marker[20];  /* a list item's bullet or number, waiting for its first text */
 } hp;
 
 static block_type current_type(const hp* s)
@@ -197,6 +199,8 @@ static void push_byte(hp* s, char c, uint8_t flags, uint32_t raw)
 	sb_putc(&s->cur, c);
 }
 
+static void synth(hp* s, const char* t);
+
 static void flush(hp* s)
 {
 	char*  t   = s->cur.s ? s->cur.s : (char*) "";
@@ -211,7 +215,7 @@ static void flush(hp* s)
 		b->path = strdup(s->cur_path);
 		b->raw  = malloc((b->len + 1) * sizeof(uint32_t));
 		for (size_t i = 0; i < b->len; i++) b->raw[i] = s->rw[a + i] - s->cur_elem_raw;
-		b->raw[b->len] = (len < s->cur.len ? s->rw[len] : s->raw) - s->cur_elem_raw;
+		b->raw[b->len] = (len < s->cur.len ? s->rw[len] : s->space_pending ? s->space_raw : s->raw) - s->cur_elem_raw;
 		/* compress flags into runs */
 		for (size_t i = 0; i < b->len;) {
 			uint8_t f = s->fl[a + i];
@@ -241,17 +245,29 @@ static void text_char(hp* s, char c)
 	uint32_t raw_here = s->raw;
 	s->raw += (uint32_t) utf16_units((unsigned char) c);
 	if (s->skip) return;
+	bool blank = c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f';
+	if (s->marker[0] && !blank && !s->pre) { /* now, not at <li>: "<li><p>text" is one line, not two */
+		char m[20];
+		snprintf(m, sizeof(m), "%s", s->marker);
+		s->marker[0]     = '\0';
+		s->space_pending = false;
+		uint32_t now     = s->raw;
+		s->raw           = raw_here;
+		synth(s, m);
+		s->raw = now;
+	}
 	note_path(s);
 	uint8_t f = cur_flags(s);
 	if (s->pre) {
 		push_byte(s, c == '\t' ? ' ' : c, f, raw_here);
 		return;
 	}
-	if (c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == '\f') {
+	if (blank) {
+		if (!s->space_pending) s->space_raw = raw_here;
 		s->space_pending = true;
 		return;
 	}
-	if (s->space_pending && s->cur.len && s->cur.s[s->cur.len - 1] != '\n') push_byte(s, ' ', 0, raw_here);
+	if (s->space_pending && s->cur.len && s->cur.s[s->cur.len - 1] != '\n') push_byte(s, ' ', 0, s->space_raw);
 	s->space_pending = false;
 	push_byte(s, c, f, raw_here);
 }
@@ -313,7 +329,7 @@ static void lower(char* t)
 
 static void dom_open(hp* s, const char* name)
 {
-	if (s->depth >= MAX_DEPTH) return;
+	if (s->depth >= MAX_DEPTH) { s->over++; return; }
 	frame* parent = s->depth ? &s->st[s->depth - 1] : NULL;
 	frame* f      = &s->st[s->depth++];
 	memset(f, 0, sizeof(*f));
@@ -341,6 +357,7 @@ static void dom_open(hp* s, const char* name)
 
 static void dom_close(hp* s, const char* name)
 {
+	if (s->over) { s->over--; return; }
 	char t[16];
 	snprintf(t, sizeof(t), "%s", name);
 	lower(t);
@@ -424,7 +441,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 		sb_free(&src);
 		sb_free(&alt);
 	} else if (is_any(name, "td", "th", NULL)) {
-		text_char(s, ' ');
+		flush(s);
 	} else if (is_any(name, "b", "strong", NULL)) {
 		s->bold++;
 	} else if (is_any(name, "i", "em", "cite")) {
@@ -439,15 +456,9 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 
 	if (!is_void && !self_closing) dom_open(s, name);
 
-	/* list markers are synthetic: add after the li frame exists so the path is right */
 	if (!strcasecmp(name, "li")) {
-		if (s->list && s->ol[s->list]) {
-			char num[16];
-			snprintf(num, sizeof(num), "%d. ", ++s->ol_num[s->list]);
-			synth(s, num);
-		} else {
-			synth(s, "\xE2\x80\xA2 ");
-		}
+		if (s->list && s->ol[s->list]) snprintf(s->marker, sizeof(s->marker), "%d. ", ++s->ol_num[s->list]);
+		else snprintf(s->marker, sizeof(s->marker), "\xE2\x80\xA2 ");
 	}
 }
 
@@ -473,7 +484,8 @@ static void close_tag(hp* s, const char* name)
 		s->in_li = false;
 	} else if (!strcasecmp(name, "li")) {
 		flush(s);
-		s->in_li = false;
+		s->in_li     = false;
+		s->marker[0] = '\0';
 	} else if (!strcasecmp(name, "figcaption")) {
 		flush(s);
 		s->in_caption = false;
@@ -563,17 +575,34 @@ static void hp_tag(void* u, bool closing, const char* name, const char* attrs, s
 	else open_tag(u, name, attrs, alen, sc);
 }
 
+/* Characters with nothing to show, or only when a line breaks there: soft hyphen, zero-width space
+ * and joiners, word joiner, BOM. The font would draw some of them (a "-" in the middle of a word).
+ * They still count as a character for highlight offsets. Returns the length, 0 if it isn't one. */
+static size_t invisible(const char* t, const char* e)
+{
+	if (e - t >= 2 && !memcmp(t, "\xC2\xAD", 2)) return 2;
+	if (e - t >= 3 && (!memcmp(t, "\xE2\x80\x8B", 3) || !memcmp(t, "\xE2\x80\x8C", 3) || !memcmp(t, "\xE2\x80\x8D", 3) ||
+	                   !memcmp(t, "\xE2\x81\xA0", 3) || !memcmp(t, "\xEF\xBB\xBF", 3)))
+		return 3;
+	return 0;
+}
+
 static void hp_text(void* u, const char* t, size_t n)
 {
 	hp*         s = u;
 	const char* e = t + n;
 	while (t < e) {
-		if (*t == '&') {
+		size_t inv = invisible(t, e);
+		if (inv) {
+			s->raw++;
+			t += inv;
+		} else if (*t == '&') {
 			sbuf   tmp;
 			sb_init(&tmp);
 			size_t k = decode_entity(t + 1, &tmp);
 			if (k && t + 1 + k <= e) {
-				if (tmp.s) text_str(s, tmp.s);
+				if (tmp.len && !invisible(tmp.s, tmp.s + tmp.len)) text_str(s, tmp.s);
+				else s->raw++;
 				t += k + 1;
 			} else {
 				text_char(s, *t++);

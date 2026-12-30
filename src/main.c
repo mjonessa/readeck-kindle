@@ -62,6 +62,7 @@ void app_refresh(bool full)
 
 void app_status(const char* msg)
 {
+	if (A.asleep) return;
 	int px = S(14), h = S(44), y = G.H - h;
 	gfx_fill(0, y, G.W, h, 0xFF);
 	gfx_fill(0, y, G.W, S(2), 0x00);
@@ -206,10 +207,22 @@ void app_apply_reading_settings(void)
 
 static void wifi_status(const char* m) { app_status(m); }
 
+bool app_wifi(void)
+{
+	bool on = false, ok = dev_wifi_ensure(30, &on, app_status);
+	A.wifi_ours |= on;
+	return ok;
+}
+
+void app_wifi_done(void)
+{
+	if (!A.wifi_ours || app_syncing()) return; /* a running sync still needs it: asked again when it ends */
+	A.wifi_ours = false;
+	if (A.cfg.wifi_off_after_sync) dev_wifi_off();
+}
+
 static void sync_finished(int rc, const sync_result* r)
 {
-	char ts[16];
-	app_clock(ts, sizeof(ts));
 	A.sync_note[0] = '\0';
 	A.sync_failed  = rc != 0;
 	bool quiet     = A.sync_quiet && rc == -1;
@@ -218,8 +231,6 @@ static void sync_finished(int rc, const sync_result* r)
 		snprintf(A.sync_note, sizeof(A.sync_note), "offline");
 		fprintf(stderr, "readeck: sync on wake: %s\n", r->error);
 	} else if (rc == 0) {
-		free(A.st.last_sync);
-		A.st.last_sync = strdup(ts);
 		A.err[0]       = '\0';
 		A.synced_at    = time(NULL);
 		int n = 0;
@@ -243,10 +254,14 @@ static void sync_blocking_push(void)
 {
 	app_status("Sending your changes\xE2\x80\xA6");
 	bool turned_on = false;
-	if (!dev_wifi_ensure(30, &turned_on, wifi_status)) return;
+	if (!dev_wifi_ensure(30, &turned_on, wifi_status)) {
+		A.wifi_ours |= turned_on;
+		return;
+	}
 	sync_result r;
 	int         rc = sync_push_only(&A.cfg, &A.st, A.tmp, &r);
-	if (turned_on && A.cfg.wifi_off_after_sync) dev_wifi_off();
+	A.wifi_ours |= turned_on;
+	app_wifi_done();
 	sync_finished(rc, &r);
 }
 
@@ -344,22 +359,35 @@ static bool changed_since_snap(const rk_item* it)
 	return diff;
 }
 
-static void copy_local(rk_item* d, const rk_item* s)
+/* Take over what the reader did while the sync ran, and only that: the rest is newer in the sync's
+ * copy. was: the item when the sync started, NULL to take everything. */
+static void copy_local(rk_item* d, const rk_item* s, const snap_item* was)
 {
-	d->progress     = s->progress;
-	d->pos          = s->pos;
-	d->changed_at   = s->changed_at;
-	d->pinned       = s->pinned;
-	d->excluded     = s->excluded;
-	d->dirty        = d->dirty || s->dirty;
-	d->want_archive = s->want_archive;
-	if (!s->archive_sent && !s->want_archive) d->archive_sent = false;
-	d->want_mark    = s->want_mark;
-	d->mark_value   = s->mark_value;
-	item_set_str(&d->add_labels, s->add_labels);
-	item_set_str(&d->del_labels, s->del_labels);
-	item_set_labels(d, (const char* const*) s->labels, s->nlabels);
-	if (s->excluded || !s->downloaded) { /* removed from the Kindle meanwhile: files are gone */
+	if (!was || was->progress != s->progress || was->pos != s->pos) {
+		d->dirty      = d->dirty || (s->dirty && (!was || was->progress != s->progress));
+		d->progress   = s->progress;
+		d->pos        = s->pos;
+		d->changed_at = s->changed_at;
+	}
+	if (!was || was->pinned != s->pinned) d->pinned = s->pinned;
+	if (!was || was->excluded != s->excluded) d->excluded = s->excluded;
+	if (!was || was->want_archive != s->want_archive) {
+		d->want_archive = s->want_archive;
+		d->archive_sent = s->archive_sent;
+	}
+	if (!was || was->want_mark != s->want_mark || was->mark_value != s->mark_value) {
+		d->want_mark  = s->want_mark;
+		d->mark_value = s->mark_value;
+	}
+	char* labels = labels_joined(s);
+	if (!was || str_differs(was->add_labels, s->add_labels) || str_differs(was->del_labels, s->del_labels) ||
+	    strcmp(was->labels, labels)) {
+		item_set_str(&d->add_labels, s->add_labels);
+		item_set_str(&d->del_labels, s->del_labels);
+		item_set_labels(d, (const char* const*) s->labels, s->nlabels);
+	}
+	free(labels);
+	if (s->excluded || (was && was->downloaded && !s->downloaded)) { /* removed from the Kindle meanwhile: files are gone */
 		d->downloaded = s->downloaded;
 		d->bytes      = s->bytes;
 	}
@@ -381,6 +409,7 @@ static void copy_meta(rk_item* d, const rk_item* s)
 	d->dl_failed        = s->dl_failed;
 	d->images_done      = s->images_done;
 	d->image_tries      = s->image_tries;
+	d->hl_stale         = s->hl_stale;
 	d->archive_sent     = s->archive_sent;
 	d->bytes            = s->bytes;
 	d->in_rule          = s->in_rule;
@@ -424,6 +453,7 @@ static void bg_child(void)
 		snprintf(r.error, sizeof(r.error), "Wi-Fi didn't connect. Your changes are saved on the Kindle and will go up next time.");
 		snprintf(r.detail, sizeof(r.detail), "Wi-Fi: not connected after 30 s\n");
 		rc = -1;
+		if (turned_on && A.cfg.wifi_off_after_sync) dev_wifi_off();
 	}
 	store_save(&A.st); /* -> library.sync.json */
 	char p[1200];
@@ -528,6 +558,7 @@ static void bg_merge_and_finish(void)
 			bool hl = !n && !r.switched && hl_any_pending(&A.st, old->id);
 			if (!hl && !changed_since_snap(old)) continue;
 			if (!n && r.switched) continue; /* another server's article */
+			const snap_item* was = n ? snap_find(old->id) : NULL;
 			if (!n) { /* added here meanwhile (or dropped by the sync while being changed): keep it */
 				n = store_add(&nst, old->id);
 				if (!n) continue;
@@ -536,7 +567,7 @@ static void bg_merge_and_finish(void)
 				store_article_path(&A.st, old->id, p2, sizeof(p2));
 				if (access(p2, F_OK)) n->downloaded = false; /* its files went with it */
 			}
-			copy_local(n, old);
+			copy_local(n, old, was);
 		}
 		nst.file[0] = '\0';
 		store_close(&A.st);
@@ -552,6 +583,7 @@ static void bg_merge_and_finish(void)
 	snap_free();
 	sync_finished(rc, &r);
 	lib_build_visible();
+	if (A.screen != SCR_BROWSE && A.screen != SCR_SERVER) app_wifi_done(); /* those two do it when you leave */
 	/* don't flash the page someone is reading; lists and the library show the new state */
 	if (A.screen != SCR_READER && A.screen != SCR_CONTENTS && A.screen != SCR_END) app_redraw(false);
 }
@@ -613,6 +645,7 @@ void app_set_screen(screen_id s)
 
 void app_redraw(bool full)
 {
+	if (A.asleep) return; /* a sync that ends now shows on waking */
 	ui_reset_hits();
 	gfx_clear();
 	switch (A.screen) {
@@ -663,8 +696,9 @@ static void page_event(int dir)
 	in_event e;
 	memset(&e, 0, sizeof(e));
 	e.kind = dir > 0 ? IN_KEY_FWD : IN_KEY_BACK;
-	if (A.screen == SCR_READER) { reader_event(&e); return; }
+	if (A.screen == SCR_READER && A.ov != OV_LABEL_PICK) { reader_event(&e); return; }
 	hit h  = { 0, 0, 0, 0, 0, 0 };
+	if (A.ov == OV_LABEL_PICK) { h.action = dir > 0 ? A_LABEL_NEXT : A_LABEL_PREV; label_pick_action(&h); return; }
 	switch (A.screen) {
 	case SCR_LIBRARY: h.action = dir > 0 ? A_LIB_NEXT : A_LIB_PREV; lib_action(&h, &e); break;
 	case SCR_LABELS: h.action = dir > 0 ? A_LABEL_NEXT : A_LABEL_PREV; labels_action(&h); break;
@@ -677,6 +711,11 @@ static void page_event(int dir)
 
 static void handle(const in_event* ev)
 {
+	if (A.asleep && ev->kind >= IN_TAP && ev->kind <= IN_KEY_BACK) { /* somehow awake without being told */
+		A.asleep = false;
+		app_redraw(true);
+		return;
+	}
 	switch (ev->kind) {
 	case IN_TAP: dispatch_tap(ev); break;
 	case IN_HOLD:
@@ -698,8 +737,10 @@ static void handle(const in_event* ev)
 		gfx_clear();
 		sleep_draw();
 		gfx_refresh(RF_FULL);
+		A.asleep = true;
 		break;
 	case IN_WAKE:
+		A.asleep = false;
 		A.woke = true;
 		app_redraw(true); /* the page first; the sync runs behind it */
 		app_sync_auto();
@@ -781,7 +822,9 @@ int main(int argc, char** argv)
 		lock = store_lock(A.cfg.data_dir, 600);
 		if (lock == -1) fprintf(stderr, "readeck: the library is still locked after 10 min; going ahead\n");
 	}
-	if (store_open(&A.st, A.cfg.data_dir)) fprintf(stderr, "readeck: library.json unreadable, starting fresh\n");
+	bool unreadable = store_open(&A.st, A.cfg.data_dir) != 0;
+	store_set_open(&A.st, NULL); /* left by a crash */
+	if (unreadable) fprintf(stderr, "readeck: library.json unreadable, starting fresh\n");
 
 	A.running = true;
 	A.screen  = SCR_LIBRARY;
@@ -803,13 +846,14 @@ int main(int argc, char** argv)
 		handle(&ev);
 	}
 
+	A.asleep = false;
 	if (g_quit && bg_pid > 0) kill(bg_pid, SIGTERM); /* killed: don't hang around */
 	bg_wait();
 	if (A.screen == SCR_READER) reader_save();
+	store_set_open(&A.st, NULL);
 	store_save(&A.st);
-	bool pending = false;
-	for (size_t i = 0; i < A.st.count; i++) pending |= item_pending(&A.st.items[i]);
-	if (A.cfg.sync_on_exit && pending && !g_quit && !getenv("RK_NO_SYNC")) app_sync(false);
+	if (A.cfg.sync_on_exit && store_unsent(&A.st) && !g_quit && !getenv("RK_NO_SYNC")) app_sync(false);
+	app_wifi_done();
 	server_close();
 	/* tell the launcher where to go */
 	snprintf(p, sizeof(p), "%s/exit-home", A.tmp);

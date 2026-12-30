@@ -107,11 +107,38 @@ void store_delete_files(rk_store* s, rk_item* it)
 	it->bytes       = 0;
 }
 
+void store_set_open(rk_store* s, const char* id)
+{
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/.open", s->dir);
+	if (id) { write_file_atomic(p, id, strlen(id)); return; }
+	char* was = read_file(p, NULL);
+	unlink(p);
+	/* deleted in Readeck while it was on screen: its files were left for the reader, and go now */
+	if (was && *was && !strchr(was, '/') && !store_find(s, was)) {
+		rk_item gone;
+		memset(&gone, 0, sizeof(gone));
+		snprintf(gone.id, sizeof(gone.id), "%s", was);
+		store_delete_files(s, &gone);
+	}
+	free(was);
+}
+
+bool store_is_open(const rk_store* s, const char* id)
+{
+	char p[1200];
+	snprintf(p, sizeof(p), "%s/.open", s->dir);
+	char* open = read_file(p, NULL);
+	bool  is   = open && !strcmp(open, id);
+	free(open);
+	return is;
+}
+
 void store_remove(rk_store* s, const char* id)
 {
 	for (size_t i = 0; i < s->count; i++) {
 		if (strcmp(s->items[i].id, id)) continue;
-		store_delete_files(s, &s->items[i]);
+		if (!store_is_open(s, id)) store_delete_files(s, &s->items[i]);
 		char p[1200];
 		store_hl_path(s, s->items[i].id, p, sizeof(p));
 		unlink(p);
@@ -126,7 +153,7 @@ bool store_remove_sent(rk_store* s, const char* id)
 {
 	/* locked, so a highlight the reader is saving right now is either seen or written afterwards */
 	int  lock    = hl_lock(s);
-	bool pending = hl_any_pending(s, id);
+	bool pending = hl_any_pending(s, id) || store_is_open(s, id);
 	if (!pending) store_remove(s, id);
 	hl_unlock(lock);
 	return !pending;
@@ -139,9 +166,8 @@ void store_reset(rk_store* s)
 		snprintf(id, sizeof(id), "%s", s->items[s->count - 1].id);
 		store_remove(s, id);
 	}
-	free(s->last_sync);
 	free(s->server_version);
-	s->last_sync = s->server_version = NULL;
+	s->server_version = NULL;
 	s->sync_since[0] = s->rule_key[0] = s->owner_server[0] = s->owner_account[0] = '\0';
 	s->full_sync_at = s->last_sync_at = s->shuffle_seed = 0;
 	s->shuffle_day = s->incremental = 0;
@@ -303,8 +329,6 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 	}
 	free(txt);
 	if (!root) return -1;
-	const char* ls = json_str(root, "last_sync", NULL);
-	if (ls) s->last_sync = strdup(ls);
 	const char* sv = json_str(root, "server_version", NULL);
 	if (sv) s->server_version = strdup(sv);
 	s->server_oauth = json_bool(root, "server_oauth", false);
@@ -345,6 +369,7 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 		it->dl_failed        = json_bool(j, "dl_failed", false);
 		it->images_done      = json_bool(j, "images_done", false); /* older libraries: check once */
 		it->image_tries      = (int) json_num(j, "image_tries", 0);
+		it->hl_stale         = json_bool(j, "hl_stale", false);
 		it->pinned           = json_bool(j, "pinned", false);
 		it->excluded         = json_bool(j, "excluded", false);
 		it->in_rule          = json_bool(j, "in_rule", true);
@@ -368,10 +393,7 @@ int store_save(rk_store* s)
 {
 	sbuf b;
 	sb_init(&b);
-	sb_puts(&b, "{\"version\":2,\"last_sync\":");
-	if (s->last_sync) sb_json_str(&b, s->last_sync);
-	else sb_puts(&b, "null");
-	sb_puts(&b, ",\"server_version\":");
+	sb_puts(&b, "{\"version\":2,\"server_version\":");
 	sb_json_str(&b, s->server_version ? s->server_version : "");
 	sb_printf(&b, ",\"server_oauth\":%s,\"shuffle_seed\":%ld,\"shuffle_day\":%d", JB(s->server_oauth), s->shuffle_seed,
 	          s->shuffle_day);
@@ -402,13 +424,14 @@ int store_save(rk_store* s)
 			sb_json_str(&b, it->labels[l]);
 		}
 		sb_putc(&b, ']');
-		sb_printf(&b, ",\"progress\":%d,\"pos\":%.6f,\"dirty\":%s,\"want_archive\":%s,\"want_mark\":%s,\"mark_value\":%s",
+		sb_printf(&b, ",\"progress\":%d,\"pos\":%.9f,\"dirty\":%s,\"want_archive\":%s,\"want_mark\":%s,\"mark_value\":%s",
 		          it->progress, it->pos, JB(it->dirty), JB(it->want_archive), JB(it->want_mark), JB(it->mark_value));
 		sb_printf(&b, ",\"changed_at\":%ld,\"downloaded\":%s,\"downloaded_words\":%d,\"pinned\":%s,\"excluded\":%s,\"in_rule\":%s,\"bytes\":%zu",
 		          (long) it->changed_at, JB(it->downloaded), it->downloaded_words, JB(it->pinned), JB(it->excluded),
 		          JB(it->in_rule), it->bytes);
-		sb_printf(&b, ",\"in_collection\":%s,\"archive_sent\":%s,\"dl_failed\":%s,\"images_done\":%s,\"image_tries\":%d",
-		          JB(it->in_collection), JB(it->archive_sent), JB(it->dl_failed), JB(it->images_done), it->image_tries);
+		sb_printf(&b, ",\"in_collection\":%s,\"archive_sent\":%s,\"dl_failed\":%s,\"images_done\":%s,\"image_tries\":%d,\"hl_stale\":%s",
+		          JB(it->in_collection), JB(it->archive_sent), JB(it->dl_failed), JB(it->images_done), it->image_tries,
+		          JB(it->hl_stale));
 		sb_puts(&b, ",\"add_labels\":"); sb_json_str(&b, it->add_labels ? it->add_labels : "");
 		sb_puts(&b, ",\"del_labels\":"); sb_json_str(&b, it->del_labels ? it->del_labels : "");
 		sb_putc(&b, '}');
@@ -420,8 +443,12 @@ int store_save(rk_store* s)
 	 * back to it */
 	char bak[1300];
 	snprintf(bak, sizeof(bak), "%s.bak", p);
-	if (!access(p, F_OK)) rename(p, bak);
-	int rc = write_file_atomic(p, b.s, b.len);
+	bool moved = !access(p, F_OK) && !rename(p, bak);
+	int  rc    = write_file_atomic(p, b.s, b.len);
+	if (rc) {
+		fprintf(stderr, "readeck: couldn't save %s: %s\n", p, strerror(errno));
+		if (moved) rename(bak, p); /* the disk is full, say: the old one stays */
+	}
 	int dfd = open(s->dir, O_RDONLY);
 	if (dfd >= 0) { fsync(dfd); close(dfd); } /* make the renames stick too */
 	sb_free(&b);
@@ -432,7 +459,6 @@ void store_close(rk_store* s)
 {
 	for (size_t i = 0; i < s->count; i++) item_free(&s->items[i]);
 	free(s->items);
-	free(s->last_sync);
 	free(s->server_version);
 	memset(s, 0, sizeof(*s));
 }

@@ -12,7 +12,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
 - **One writer at a time**: the app and the background-sync helper never write the library at the same time. A background sync skips while Readeck is open, and opening Readeck mid-sync waits for that sync to finish ("Waiting for the background sync to finish…").
 - **Incremental sync**: after the first full sync, the app asks Readeck only for what changed (`/api/bookmarks/sync`). It falls back to a full pull on servers without that route, and does a full pull at least weekly.
 - **Sync rule** — decides what's kept on the Kindle out of your whole library:
-  - newest, oldest or random *N*, or all;
+  - newest, oldest or random *N*, or all (up to a limit you set, 300 to start with);
   - from unread, unread + in progress, or all unarchived;
   - optionally only one label, or only favourites;
   - for random: reshuffle every sync, daily or never.
@@ -46,7 +46,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
 - **Highlights**: hold a word and drag to select, pick one of Readeck's colours (four grey patterns, plus "Line" for Readeck's transparent highlight) and optionally add a note. Tap a highlight to change or remove it.
 - **Light**: brightness and warmth (warmth only on Oasis models with an amber light), Off/Daytime/Bedtime presets.
 - **End-of-article screen**:
-  - mark read + archive (the default; page-forward again takes it), mark read and keep, or leave as is;
+  - mark read + archive (the default; page-forward again takes it), mark read and keep (pins it, so it stays on the Kindle), or leave as is (keeps your place, still in progress);
   - favourite;
   - back to the last page;
   - "Archive & read next".
@@ -63,7 +63,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - Reading list / Archived / All;
   - newest or oldest first, label and favourites filters;
   - **Search** your whole Readeck (titles, text, sites, labels);
-  - **Get** pins one article to the Kindle; **Get whole page** pins the whole page;
+  - **Get** pins one article to the Kindle; **Get whole page** pins the whole page, and says how many downloaded and how many didn't;
   - **Save a link**: type a web address and Readeck saves it; once Readeck has fetched the page, the Kindle downloads and pins it (if Readeck is still busy, the next sync brings it down).
 
 ### Device and setup
@@ -76,7 +76,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - server status;
   - storage (text vs images), with clear images / clear all;
   - background sync while the Kindle sleeps (experimental). Switching it on also starts the helper whenever the Kindle boots (an upstart job, `/etc/upstart/readeck-sync.conf`); switching it Off removes that job;
-  - Wi-Fi off after a sync;
+  - Wi-Fi off after a sync, or after leaving Browse, if Readeck was what turned it on;
   - where Exit takes you;
   - **Check for update**: installs the latest [GitHub release](https://github.com/mjonessa/readeck-kindle/releases) over Wi-Fi, keeping your library and settings. Once it's installed the button becomes **Relaunch**, which restarts Readeck on the new version. Release builds check the repo they were built from; `update_repo` in config.ini overrides it.
     - it only installs a newer version, and only if the zip matches the release's `readeck-kindle.sha256`;
@@ -170,6 +170,9 @@ On a **Kindle Oasis 3 (2019), FW 5.17.1**:
 Not tried on a real Kindle yet:
 
 - sync on wake, with Wi-Fi reconnecting and with Wi-Fi off;
+- Wi-Fi going off again after Browse, a saved link, or KUAL's "Sync in background";
+- a sync that finishes while the sleep screen is up (it no longer draws over it);
+- touch events that arrive together while the screen repaints (tested on the desktop);
 - the warning when you change server with unsent changes;
 - images that redirect to another address, with the Kindle's own curl;
 - background sync while the Kindle sleeps (`rtcWakeup`), which is experimental, and the boot job across an actual reboot;

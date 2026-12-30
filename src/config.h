@@ -43,7 +43,7 @@ typedef struct {
 	rule_shuffle shuffle;
 	bool         sync_on_start, sync_on_exit;
 	int          sync_open_after_min; /* sync on open only if the last sync is older than this (0 = always) */
-	int          max_articles;
+	int          max_articles;        /* the most RULE_ALL keeps */
 	bool         download_images;
 
 	/* end of article */

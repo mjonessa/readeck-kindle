@@ -480,4 +480,95 @@ grep -q "Filler paragraph" "$A" || fail "article not refreshed"
 [ "$(head -c 4 "$IMG" | tail -c 3)" = PNG ] || fail "image not refreshed"
 [ -f "$N/data/img/bm115/unused.png" ] && fail "image the article no longer uses left behind"
 
+echo "27. a passing server error doesn't switch incremental sync off, and a failed list says why"
+fresh "rule = newest
+rule_count = 5"
+runn >/dev/null
+stat() { curl -s "localhost:$PORT/_stats" | python3 -c "import json,sys; print(json.load(sys.stdin)['$1'])"; }
+post _fail '{"sync":502}'
+runn | grep -q "rc=0 " || fail "no full pull when the incremental one fails"
+post _fail '{"sync":0}'
+L0=$(stat list_calls); S0=$(stat sync_calls)
+runn | grep -q "rc=0 " || fail "sync after a passing error"
+[ "$(stat sync_calls)" -gt "$S0" ] && [ "$(stat list_calls)" = "$L0" ] || fail "incremental sync stayed off after one error"
+post _fail '{"sync":502,"list":503}'
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=-2 .*HTTP 503" || fail "a failed list isn't explained: $OUT"
+post _fail '{"sync":0,"list":0}'
+
+echo "28. highlights that couldn't be fetched come at the next sync"
+post _annotate '{"bm119":{"id":"late1","start_selector":"section/p[2]","start_offset":0,"end_selector":"section/p[2]","end_offset":9,"color":"blue"}}'
+post _set '{"bm119":{"title":"Changed"}}'
+post _fail '{"annotations":503}'
+runn | grep -q "rc=0 " || fail "sync without highlights"
+"$CLI" "$N" hls bm119 | grep -q blue && fail "the mock didn't fail"
+post _fail '{"annotations":0}'
+runn | grep -q "rc=0 " || fail "sync after failed highlights"
+"$CLI" "$N" hls bm119 | grep -q blue || fail "highlights missed once never came"
+
+echo "29. from an empty library to another server: everything there comes, old articles too"
+PORT5=${PORT5:-8769}
+PORT6=${PORT6:-8770}
+MOCK_USER=nobody python3 "$(dirname "$0")/mock_readeck.py" $PORT5 0 &
+MOCK5=$!
+MOCK_CLOCK=-7200 MOCK_IDS="a-server-with-very-long-bookmark-ids-0123456789-" python3 "$(dirname "$0")/mock_readeck.py" $PORT6 60 &
+MOCK6=$!
+trap 'kill $MOCK $MOCK3 $MOCK4 $MOCK5 $MOCK6 2>/dev/null; rm -rf "$T"' EXIT
+sleep 1
+rm -rf "$N"; mkdir -p "$N"; cfgn $PORT5 "rule_count = 20"
+runn | grep -q "rc=0 .*downloaded=0" || fail "sync with an empty server"
+cfgn $PORT3 "rule_count = 20"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*downloaded=8" || fail "from an empty library to another server: $OUT"
+
+echo "30. long ids, and a server whose clock is two hours behind ours"
+PORT=$PORT6
+fresh "rule = newest
+rule_count = 5"
+OUT=$(runn)
+echo "$OUT" | grep -q "rc=0 .*added=60 .*downloaded=5" || fail "long ids: $OUT"
+LONG=a-server-with-very-long-bookmark-ids-0123456789-
+ALL=$(python3 -c "import json; print(json.dumps({'$LONG%03d' % i: {'title': 'Renamed'} for i in range(60)}))")
+post _set "$ALL"
+runn | grep -q "rc=0 " || fail "incremental sync with long ids"
+[ "$("$CLI" "$N" list all | grep -c Renamed)" = 60 ] || fail "changes missed: long request or clock difference"
+
+echo "31. the article on screen isn't taken away by a sync"
+PORT=$PORT4
+fresh "rule = newest
+rule_count = 5"
+runn >/dev/null
+printf bm118 >"$N/data/.open"
+post _set '{"bm118":{"is_archived":true},"bm117":{"is_archived":true}}'
+runn >/dev/null
+[ -f "$N/data/articles/bm118.html" ] || fail "the open article was deleted"
+[ -f "$N/data/articles/bm117.html" ] && fail "an archived article was kept"
+rm "$N/data/.open"
+runn >/dev/null
+[ -f "$N/data/articles/bm118.html" ] && fail "still there after it was closed"
+post _set '{"bm118":{"is_archived":false},"bm117":{"is_archived":false}}'
+
+echo "32. a library that can't be written leaves the last one in place"
+"$CLI" "$N" list >"$T/before"
+mkdir "$N/data/library.json.tmp"
+"$CLI" "$N" progress bm116 77 2>/dev/null || true
+rmdir "$N/data/library.json.tmp"
+[ -f "$N/data/library.json" ] || fail "no library after a failed save"
+"$CLI" "$N" list | cmp -s - "$T/before" || fail "library changed by a failed save"
+
+echo "33. an address typed as Http:// works"
+printf 'server = Http://127.0.0.1:%s\ntoken = testtoken\nrule = newest\nrule_count = 5\n' $PORT >"$N/config.ini"
+runn | grep -q "rc=0 " || fail "Http:// address"
+
+echo "34. all: keeps up to max_articles, the newest; the limit is for this rule only"
+fresh "rule = all
+pool = all
+max_articles = 7"
+runn | grep -q "rc=0 .*downloaded=7" || fail "max_articles"
+"$CLI" "$N" list | head -1 | grep -q "^bm119" || fail "the limit doesn't keep the newest"
+cfgn $PORT "rule = newest
+rule_count = 9
+max_articles = 7"
+[ "$(runn >/dev/null; "$CLI" "$N" list | wc -l | tr -d ' ')" = 9 ] || fail "the limit for all cut rule_count"
+
 echo "all sync tests passed"

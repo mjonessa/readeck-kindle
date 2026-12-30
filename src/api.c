@@ -32,10 +32,13 @@ static void urlenc(sbuf* b, const char* s)
 static int call(api_ctx* a, const char* method, const char* path, const char* body, const char* out, char** resp_body,
                 long* total)
 {
-	char url[1400];
-	snprintf(url, sizeof(url), "%s%s", a->cfg->server, path);
+	sbuf url; /* 50 ids or a long search: no fixed size */
+	sb_init(&url);
+	sb_puts(&url, a->cfg->server);
+	sb_puts(&url, path);
 	http_resp r;
-	int       rc = http_request(&a->http, method, url, body, out, &r);
+	int       rc = http_request(&a->http, method, url.s, body, out, &r);
+	sb_free(&url);
 	a->last      = r;
 	a->last.body = NULL;
 	if (total) *total = r.total_count;
@@ -189,7 +192,7 @@ int api_article(api_ctx* a, const char* id, const char* out)
 int api_download(api_ctx* a, const char* url, const char* out)
 {
 	http_resp r;
-	char      full[1400];
+	char      full[4096];
 	http_ctx  h = a->http;
 	if (url[0] == '/') snprintf(full, sizeof(full), "%s%s", a->cfg->server, url);
 	else {

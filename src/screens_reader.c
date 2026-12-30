@@ -41,13 +41,20 @@ static bool path_eq(const char* a, const char* b)
 	}
 }
 
-static bool resolve(const char* sel, int off, bool is_end, uint32_t* bo, uint32_t* oo)
+static bool resolve(const char* sel, int off, uint32_t* bo, uint32_t* oo)
 {
+	bool found = false;
 	for (size_t i = 0; i < A.d.n; i++) {
 		block* b = &A.d.v[i];
 		if (!b->raw || !b->path[0] || !path_eq(b->path, sel)) continue;
-		/* a long element may be split over several blocks: pick the one containing off */
-		if ((int) b->raw[b->len] < off && !(i + 1 < A.d.n && !path_eq(A.d.v[i + 1].path, sel))) continue;
+		/* an element may be split over several blocks (an image or a list in the middle of it): pick
+		 * the one containing off, or failing that the end of the last one */
+		if ((int) b->raw[b->len] < off) {
+			*bo   = (uint32_t) i;
+			*oo   = (uint32_t) b->len;
+			found = true;
+			continue;
+		}
 		for (uint32_t k = 0; k <= b->len; k++) {
 			if ((int) b->raw[k] >= off) {
 				*bo = (uint32_t) i;
@@ -55,12 +62,8 @@ static bool resolve(const char* sel, int off, bool is_end, uint32_t* bo, uint32_
 				return true;
 			}
 		}
-		*bo = (uint32_t) i;
-		*oo = (uint32_t) b->len;
-		(void) is_end;
-		return true;
 	}
-	return false;
+	return found;
 }
 
 static void resolve_all(void)
@@ -72,8 +75,8 @@ static void resolve_all(void)
 		rk_highlight* h = &A.hl.v[i];
 		if (h->deleted) continue;
 		hl_range r;
-		if (!resolve(h->start_sel, h->start_off, false, &r.b0, &r.o0)) continue;
-		if (!resolve(h->end_sel, h->end_off, true, &r.b1, &r.o1)) continue;
+		if (!resolve(h->start_sel, h->start_off, &r.b0, &r.o0)) continue;
+		if (!resolve(h->end_sel, h->end_off, &r.b1, &r.o1)) continue;
 		if (pos_cmp(r.b0, r.o0, r.b1, r.o1) >= 0) continue;
 		r.kind = color_kind(h->color);
 		r.idx  = i;
@@ -157,6 +160,10 @@ void reader_open(rk_item* it)
 	if (!html) {
 		snprintf(A.err, sizeof(A.err), "That article's file is missing. Sync again to download it.");
 		it->downloaded = false;
+		store_save(&A.st);
+		A.screen = SCR_LIBRARY;
+		A.ov     = OV_NONE;
+		lib_build_visible();
 		app_redraw(false);
 		return;
 	}
@@ -171,6 +178,7 @@ void reader_open(rk_item* it)
 	store_image_dir(&A.st, it->id, A.img_dir, sizeof(A.img_dir));
 	hl_load(&A.st, it->id, &A.hl);
 	A.item = it;
+	store_set_open(&A.st, it->id);
 	snprintf(A.rid, sizeof(A.rid), "%s", it->id);
 	A.page       = 0;
 	A.selecting  = false;
@@ -214,6 +222,7 @@ void reader_close(void)
 	ts_free(&A.L);
 	hl_free(&A.hl);
 	A.item = NULL;
+	store_set_open(&A.st, NULL);
 	app_set_screen(SCR_LIBRARY);
 }
 
@@ -430,8 +439,11 @@ static void draw_note_keyboard(void)
 	gfx_text(S(20), y + S(12), G.W / 2, "Note", TX_BOLD, S(16), AL_LEFT);
 	ui_button(G.W - S(100), y + S(6), S(80), S(42), "Done", BTN_PRIMARY, S(14), A_SEL_SAVE, 1);
 	gfx_frame(S(20), y + S(54), G.W - S(40), S(84), S(2), 0x00);
+	/* the end of a long note, where the typing happens */
+	size_t from = strlen(A.note) > 180 ? strlen(A.note) - 180 : 0;
+	while ((A.note[from] & 0xC0) == 0x80) from++;
 	char t[640];
-	snprintf(t, sizeof(t), "%s|", A.note);
+	snprintf(t, sizeof(t), "%s%s|", from ? "\xE2\x80\xA6" : "", A.note + from);
 	gfx_text_box(S(32), y + S(62), G.W - S(64), S(72), t, 0, S(16), false, false);
 	keyboard_draw(G.H - kbh, kbh);
 }
@@ -476,36 +488,27 @@ static void turn(int dir)
 	}
 }
 
-static rk_item* next_item(void)
-{
-	lib_build_visible();
-	for (size_t i = 0; i < A.nvis; i++) {
-		if (!strcmp(A.st.items[A.vis[i]].id, A.rid)) {
-			for (size_t k = i + 1; k < A.nvis; k++) {
-				rk_item* n = &A.st.items[A.vis[k]];
-				if (n->progress < 100) return n;
-			}
-			break;
-		}
-	}
-	return NULL;
-}
-
 void finish_article(finish_action how, bool go_next)
 {
 	rk_item* it = cur();
 	if (it) {
-		store_set_progress(&A.st, it, 0, 100);
-		it->pos = 0;
-		if (how == FINISH_ARCHIVE) store_mark_archive(&A.st, it);
+		if (how == FINISH_NONE) { /* not finished with it: this page is the place to come back to */
+			int pct = progress_pct();
+			store_set_progress(&A.st, it, ts_page_fraction(&A.d, &A.L, A.page), pct < 100 ? pct : 99);
+		} else {
+			store_set_progress(&A.st, it, 0, 100);
+			if (how == FINISH_ARCHIVE) store_mark_archive(&A.st, it);
+			else it->pinned = true; /* or the Unread rule takes it off at the next sync */
+		}
 		store_save(&A.st);
 	}
-	rk_item* n = go_next ? next_item() : NULL;
+	rk_item* n = go_next ? lib_next_unread(A.rid) : NULL;
 	char     nid[64] = "";
 	if (n) snprintf(nid, sizeof(nid), "%s", n->id);
 	doc_free(&A.d);
 	ts_free(&A.L);
 	hl_free(&A.hl);
+	store_set_open(&A.st, NULL);
 	if (nid[0] && (n = store_find(&A.st, nid))) { reader_open(n); return; }
 	A.item = NULL;
 	app_set_screen(SCR_LIBRARY);
@@ -578,17 +581,12 @@ static bool word_at(int x, int y, bool start)
 	if (start) {
 		A.anchor_b = b;
 		A.anchor_o = s;
+		A.anchor_e = e;
 		sel_set(b, s, b, e);
-		/* remember the anchor word's end too */
-		A.sel_b1 = b;
-		A.sel_o1 = e;
+	} else if (pos_cmp(b, s, A.anchor_b, A.anchor_o) < 0) { /* backwards: up to the end of the first word */
+		sel_set(b, s, A.anchor_b, A.anchor_e);
 	} else {
-		if (pos_cmp(b, s, A.anchor_b, A.anchor_o) < 0) {
-			/* extend backwards: anchor word end stays the end */
-			sel_set(b, s, A.sel_b1, A.sel_o1 > A.anchor_o ? A.sel_o1 : A.anchor_o);
-		} else {
-			sel_set(A.anchor_b, A.anchor_o, b, e);
-		}
+		sel_set(A.anchor_b, A.anchor_o, b, e);
 	}
 	return true;
 }
@@ -598,8 +596,10 @@ static bool word_at(int x, int y, bool start)
 void reader_event(const in_event* ev)
 {
 	switch (ev->kind) {
-	case IN_KEY_FWD: if (A.ov == OV_NONE) turn(1); else { A.ov = OV_NONE; app_redraw(false); } break;
-	case IN_KEY_BACK: if (A.ov == OV_NONE) turn(-1); else { A.ov = OV_NONE; app_redraw(false); } break;
+	case IN_KEY_FWD: if (A.ov == OV_KEYBOARD) break; /* a brush of the page button mustn't lose the note */
+		if (A.ov == OV_NONE) turn(1); else { A.ov = OV_NONE; app_redraw(false); } break;
+	case IN_KEY_BACK: if (A.ov == OV_KEYBOARD) break;
+		if (A.ov == OV_NONE) turn(-1); else { A.ov = OV_NONE; app_redraw(false); } break;
 	case IN_SWIPE:
 		if (A.ov != OV_NONE) break;
 		if (abs(ev->dx) > abs(ev->dy)) turn(ev->dx < 0 ? 1 : -1);
@@ -628,8 +628,12 @@ void reader_event(const in_event* ev)
 	case IN_HOLD_END:
 		if (!A.selecting) break;
 		A.selecting = false;
-		if (!A.d.v[A.sel_b0].path[0]) {
+		if (!A.d.v[A.sel_b0].path[0] && A.d.v[A.sel_b0].type != B_IMG) {
 			app_status("The title and site line can't be highlighted.");
+			break;
+		}
+		if (!A.d.v[A.sel_b0].raw || !A.d.v[A.sel_b1].raw || !A.d.v[A.sel_b1].path[0]) {
+			app_status("The text that stands in for an image can't be highlighted.");
 			break;
 		}
 		A.ov = OV_SELECT;
@@ -746,6 +750,10 @@ void reader_action(const hit* h, const in_event* ev)
 		case A_SEL_NOTE:
 			if (A.sel_hl >= 0 && (size_t) A.sel_hl < nHR) {
 				rk_highlight* x = &A.hl.v[HR[A.sel_hl].idx];
+				if (x->note && strlen(x->note) >= sizeof(A.note)) { /* saving would cut it short */
+					app_status("This note is too long to edit here. Change it in Readeck.");
+					return;
+				}
 				snprintf(A.note, sizeof(A.note), "%s", x->note ? x->note : "");
 			}
 			A.ov = OV_KEYBOARD;
@@ -810,7 +818,8 @@ void contents_draw(void)
 	char hlt[32];
 	int  nh = 0;
 	for (size_t i = 0; i < A.hl.n; i++) nh += !A.hl.v[i].deleted;
-	snprintf(hlt, sizeof(hlt), "Highlights %d", nh);
+	int lost = nh - (int) nHR; /* the article's text has changed, and these no longer have a place in it */
+	snprintf(hlt, sizeof(hlt), "Highlights %zu", nHR);
 	const char* tabs[2] = { "Contents", hlt };
 	ui_segmented(S(150), S(8), G.W - S(160), S(48), tabs, 2, A.contents_tab, S(15), A_CT_TAB);
 	rk_item* it = cur();
@@ -820,7 +829,12 @@ void contents_draw(void)
 	y += S(44);
 	int rh = A.contents_tab ? S(96) : S(56), rows = (G.H - y - S(110)) / rh;
 	if (rows < 1) rows = 1;
-	int n = 0;
+	int    n = 0;
+	size_t entries = A.contents_tab ? nHR : 0;
+	for (size_t i = 0; !A.contents_tab && i < A.d.n; i++)
+		entries += A.d.v[i].type == B_H1 || A.d.v[i].type == B_H2 || A.d.v[i].type == B_H3;
+	size_t pages = entries ? (entries + (size_t) rows - 1) / (size_t) rows : 1;
+	if (A.contents_page >= pages) A.contents_page = pages - 1;
 	size_t skip = A.contents_page * (size_t) rows;
 	if (A.contents_tab == 0) {
 		size_t curp = A.page;
@@ -830,7 +844,7 @@ void contents_draw(void)
 			if (skip) { skip--; continue; }
 			if (n >= rows) break;
 			int    ry = y + n * rh;
-			size_t pg = ts_page_for_block(&A.L, i);
+			size_t pg = ts_page_for_pos(&A.L, (uint32_t) i, 0);
 			bool   here = pg <= curp && (i + 1 >= A.d.n || 1);
 			(void) here;
 			int ind = b->type == B_H3 ? S(22) : 0;
@@ -849,12 +863,17 @@ void contents_draw(void)
 			if (n >= rows) break;
 			rk_highlight* h  = &A.hl.v[HR[i].idx];
 			int           ry = y + n * rh;
-			size_t        pg = ts_page_for_block(&A.L, HR[i].b0);
+			size_t        pg = ts_page_for_pos(&A.L, HR[i].b0, HR[i].o0);
 			gfx_fill(S(24), ry + S(10), S(4), rh - S(36), 0x00);
 			gfx_text_box(S(40), ry + S(8), G.W - S(64), ui_line_h(S(16)) * 2, h->text ? h->text : "", 0, S(16), false, false);
-			char m[200];
-			snprintf(m, sizeof(m), "Page %zu \xC2\xB7 %s%s%s", pg + 1, h->color, h->note ? " \xC2\xB7 note: " : "", h->note ? h->note : "");
-			if (h->dirty) strncat(m, " \xC2\xB7 waiting to sync", sizeof(m) - strlen(m) - 1);
+			char m[400];
+			snprintf(m, sizeof(m), "Page %zu \xC2\xB7 %s%s%s%s", pg + 1, h->color, h->dirty ? " \xC2\xB7 waiting to sync" : "",
+			         h->note ? " \xC2\xB7 note: " : "", h->note ? h->note : "");
+			size_t ml = strlen(m); /* cut on a character, not inside one */
+			if (ml + 1 == sizeof(m)) {
+				while (ml && (m[ml - 1] & 0xC0) == 0x80) ml--;
+				if (ml) m[ml - 1] = '\0';
+			}
 			gfx_text(S(40), ry + rh - S(26), G.W - S(64), m, TX_ITALIC, S(13), AL_LEFT);
 			ui_hline(S(24), ry + rh - 1, G.W - S(48), 1, 0xDD);
 			ui_hit(0, ry, G.W, rh, A_CT_GOTO, (int) pg);
@@ -864,7 +883,22 @@ void contents_draw(void)
 	}
 	int fy = G.H - S(96);
 	ui_hline(0, fy, G.W, S(2), 0x00);
-	gfx_text(S(24), fy + S(10), G.W / 2, "Go to", 0, S(14), AL_LEFT);
+	gfx_text(S(24), fy + S(10), G.W / 4, "Go to", 0, S(14), AL_LEFT);
+	if (A.contents_tab && lost > 0) {
+		char l[80];
+		snprintf(l, sizeof(l), "%d more no longer fit%s this text", lost, lost == 1 ? "s" : "");
+		gfx_text(S(24), fy - S(24), G.W - S(48), l, TX_ITALIC, S(13), AL_LEFT);
+	}
+	if (pages > 1) {
+		char pg[48];
+		int  px = G.W - S(24) - S(210);
+		snprintf(pg, sizeof(pg), "%zu / %zu", A.contents_page + 1, pages);
+		gfx_text(px, fy + S(10), S(70), "\xE2\x80\xB9", 0, S(18), AL_CENTER);
+		gfx_text(px + S(70), fy + S(10), S(70), pg, 0, S(14), AL_CENTER);
+		gfx_text(px + S(140), fy + S(10), S(70), "\xE2\x80\xBA", 0, S(18), AL_CENTER);
+		ui_hit(px, fy - S(8), S(90), S(42), A_CT_PREV, 0);
+		ui_hit(px + S(120), fy - S(8), S(90), S(42), A_CT_NEXT, 0);
+	}
 	const char* go[5] = { "Start", "25%", "50%", "75%", "End" };
 	int         bw    = (G.W - S(48) - S(24)) / 5;
 	for (int i = 0; i < 5; i++) ui_button(S(24) + i * (bw + S(6)), fy + S(36), bw, S(48), go[i], BTN_THIN, S(15), A_CT_GO, i);
@@ -905,8 +939,8 @@ void end_draw(void)
 	         A.L.npages, A.L.npages);
 	gfx_text(x, y, w, m, TX_ITALIC, S(15), AL_LEFT);
 	y += S(48);
-	const char* L[3] = { "Mark read + archive", "Mark read, keep in list", "Leave as is (stays at 100%)" };
-	const char* sub[3] = { "Leaves your reading list", "", "" };
+	const char* L[3] = { "Mark read + archive", "Mark read, keep in list", "Leave as is" };
+	const char* sub[3] = { "Leaves your reading list", "Pinned, so it stays here", "Keeps your place, in progress" };
 	for (int i = 0; i < 3; i++) {
 		bool def = (int) A.cfg.finish == i;
 		int  bh  = def ? S(76) : S(60);
@@ -919,7 +953,8 @@ void end_draw(void)
 			gfx_text_inverse(x + S(18), y + (bh - S(24)) / 2, S(30), "\xE2\x9C\x93", 0, S(24), AL_LEFT);
 		} else {
 			gfx_frame(x, y, w, bh, S(2), 0x00);
-			gfx_text(x + S(56), y + (bh - S(17)) / 2, w - S(70), L[i], 0, S(17), AL_LEFT);
+			gfx_text(x + S(56), y + S(9), w - S(70), L[i], 0, S(17), AL_LEFT);
+			gfx_text(x + S(56), y + S(34), w - S(70), sub[i], TX_ITALIC, S(13), AL_LEFT);
 		}
 		ui_hit(x, y, w, bh, A_END_ARCHIVE + i, 0);
 		y += bh + S(10);
@@ -929,7 +964,7 @@ void end_draw(void)
 	ui_button(x, y, w / 2 - S(5), S(52), fav ? "\xE2\x98\x85 Favourite" : "\xE2\x98\x86 Add to favourites", fav ? BTN_SELECTED : BTN_THIN, S(15), A_END_FAV, 0);
 	ui_button(x + w / 2 + S(5), y, w / 2 - S(5), S(52), "\xE2\x80\xB9 Back to last page", BTN_THIN, S(15), A_END_BACK, 0);
 
-	rk_item* n = next_item();
+	rk_item* n = lib_next_unread(A.rid);
 	int      fy = G.H - S(150);
 	ui_hline(x, fy, w, S(2), 0x00);
 	if (n) {

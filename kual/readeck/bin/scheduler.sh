@@ -22,6 +22,7 @@ next_slot() {
 	esac
 }
 
+SCHED=$(cat "$BASE/data/schedule" 2>/dev/null)
 NEXT=$(next_slot)
 lipc-wait-event -m com.lab126.powerd readyToSuspend,wakeupFromSuspend,resuming 2>/dev/null | while read -r ev _; do
 	[ "$(next_slot)" = 0 ] && break
@@ -30,6 +31,8 @@ lipc-wait-event -m com.lab126.powerd readyToSuspend,wakeupFromSuspend,resuming 2
 	now=$(date +%s)
 	case "$ev" in
 		readyToSuspend)
+			S=$(cat "$BASE/data/schedule" 2>/dev/null) # changed in the app since: work out the slot again
+			[ "$S" = "$SCHED" ] || { SCHED=$S; NEXT=$(next_slot); }
 			secs=$((NEXT - now)); [ "$secs" -lt 60 ] && secs=60
 			lipc-set-prop -i com.lab126.powerd rtcWakeup "$secs" 2>/dev/null ;;
 		wakeupFromSuspend|resuming)

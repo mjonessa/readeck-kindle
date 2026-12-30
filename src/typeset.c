@@ -434,17 +434,18 @@ size_t ts_page_for_fraction(const doc* d, const ts_layout* l, double frac)
 {
 	size_t page = 0;
 	for (size_t i = 0; i < l->npages; i++) {
-		if (frac_at(d, l->page_block[i], l->page_off[i]) <= frac + 1e-9) page = i;
+		/* a saved place has been through a file with 6 decimals: rounded down, it's still this page */
+		if (frac_at(d, l->page_block[i], l->page_off[i]) <= frac + 1e-6) page = i;
 		else break;
 	}
 	return page;
 }
 
-size_t ts_page_for_block(const ts_layout* l, size_t block)
+size_t ts_page_for_pos(const ts_layout* l, uint32_t block, uint32_t off)
 {
 	size_t page = 0;
 	for (size_t i = 0; i < l->npages; i++) {
-		if (l->page_block[i] <= block) page = i;
+		if (pos_cmp(l->page_block[i], l->page_off[i], block, off) <= 0) page = i;
 		else break;
 	}
 	return page;

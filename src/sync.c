@@ -211,7 +211,7 @@ static int push_highlights(ctx* c, rk_item* it)
  * stays until it is (or the highlight is removed). push() lets go of it then. */
 static void keep_for_highlight(ctx* c, rk_item* it)
 {
-	slog(c, "%s kept: it has a highlight that isn't sent", it->id);
+	slog(c, "%s kept for now: it's open, or has a highlight that isn't sent", it->id);
 	it->want_archive = it->archive_sent = true;
 }
 
@@ -315,6 +315,7 @@ static rk_item* apply_remote(rk_store* st, const jval* b, int* added)
 		it->progress = sp; /* read further elsewhere */
 		it->pos      = sp >= 100 ? 0 : sp / 100.0;
 	}
+	if (it->downloaded && strcmp(it->updated, json_str(b, "updated", ""))) it->hl_stale = true;
 	if (it->archive_sent && !json_bool(b, "is_archived", false)) it->want_archive = it->archive_sent = false; /* taken out of the archive again */
 	it->server_progress = sp;
 	it->server_marked   = json_bool(b, "is_marked", false);
@@ -375,7 +376,7 @@ static int pull_full(ctx* c)
 		rk_item* it = &st->items[i];
 		if (ids_has(&seen, it->id) || (item_pending(it) && !it->archive_sent) || it->in_collection) { i++; continue; }
 		bool unsent = hl_any_pending(st, it->id);
-		if (it->pinned || unsent) {
+		if (it->pinned || unsent || store_is_open(st, it->id)) {
 			jval* b = api_get(&c->api, it->id);
 			if (b) {
 				if (!it->pinned && json_bool(b, "is_archived", false)) keep_for_highlight(c, it);
@@ -387,7 +388,7 @@ static int pull_full(ctx* c)
 			if (c->api.last.status != 404) { i++; continue; } /* keep on errors */
 		}
 		bool had = it->downloaded;
-		if (unsent) store_remove(st, it->id); /* deleted in Readeck, highlights and all */
+		if (unsent || store_is_open(st, it->id)) store_remove(st, it->id); /* deleted in Readeck, highlights and all */
 		else if (!store_remove_sent(st, it->id)) { i++; continue; } /* highlighted just now */
 		c->res->removed += had;
 	}
@@ -403,6 +404,18 @@ static void iso_utc(long t, char* out, size_t n)
 	strftime(out, n, "%Y-%m-%dT%H:%M:%SZ", tm);
 }
 
+/* The server wouldn't give us a list. Says so; returns -1 offline, -2 otherwise. */
+static int list_failed(ctx* c)
+{
+	int code = c->api.last.status;
+	if (!code) return -1;
+	if (!auth_failed(c, code)) {
+		fail(c, "Readeck sent an unexpected answer (HTTP %d).", code);
+		slog(c, "list: HTTP %d", code);
+	}
+	return -2;
+}
+
 /* Fetch metadata for a list of ids (chunks of 50) and apply it */
 static int fetch_ids(ctx* c, char** ids, size_t n)
 {
@@ -410,7 +423,7 @@ static int fetch_ids(ctx* c, char** ids, size_t n)
 		size_t    k = n - off < 50 ? n - off : 50;
 		api_query q = { .archived = -1, .limit = (int) k, .ids = (const char* const*) ids + off, .nids = (int) k };
 		jval*     arr = api_list(&c->api, &q, NULL);
-		if (!arr) return c->api.last.status ? -2 : -1;
+		if (!arr) return list_failed(c);
 		for (jval* b = arr->child; b; b = b->next) {
 			const char* id = json_str(b, "id", NULL);
 			if (!id) continue;
@@ -432,7 +445,8 @@ static int fetch_ids(ctx* c, char** ids, size_t n)
 	return 0;
 }
 
-/* /api/bookmarks/sync: only what changed since the last sync. Returns 1 if the server can't do it. */
+/* /api/bookmarks/sync: only what changed since the last sync. Returns 1 if that isn't to be had: for
+ * good when the server has no such route, or just now when it (or a proxy) had a hiccup. */
 static int pull_incremental(ctx* c)
 {
 	status(c, "Checking what changed", 0, 0);
@@ -442,7 +456,7 @@ static int pull_incremental(ctx* c)
 		if (!code) return -1;
 		if (auth_failed(c, code)) return -2;
 		slog(c, "incremental sync not available (HTTP %d), doing a full pull", code);
-		c->st->incremental = -1;
+		if (code == 404 || code == 405) c->st->incremental = -1;
 		return 1;
 	}
 	idlist upd = { 0 };
@@ -477,7 +491,8 @@ static int pull(ctx* c, bool force_full)
 	rk_store* st      = c->st;
 	long      now     = (long) time(NULL);
 	char      since[40];
-	iso_utc(now - 120, since, sizeof(since)); /* small overlap for clock skew */
+	/* by the server's clock: the Kindle's may be wrong, and one that runs ahead would miss changes */
+	iso_utc((c->api.last.date ? (long) c->api.last.date : now) - 120, since, sizeof(since));
 	bool      can_inc = !force_full && st->sync_since[0] && st->incremental >= 0 && now - st->full_sync_at < 7 * 86400L;
 	int       rc      = 1;
 	if (can_inc) rc = pull_incremental(c);
@@ -521,7 +536,7 @@ static int collect(ctx* c)
 		if (!arr) {
 			free(extra);
 			ids_free(&members);
-			return c->api.last.status ? -2 : -1;
+			return list_failed(c);
 		}
 		int n = 0;
 		for (jval* b = arr->child; b; b = b->next, n++) {
@@ -609,8 +624,7 @@ int sync_apply_rule(const rk_config* cfg, rk_store* st, long now)
 	rule_dir  = cfg->rule == RULE_OLDEST ? 1 : cfg->rule == RULE_RANDOM ? 2 : 0;
 	rule_seed = st->shuffle_seed;
 	qsort(cand, nc, sizeof(*cand), cmp_rule);
-	size_t take = cfg->rule == RULE_ALL ? nc : (size_t) cfg->rule_count;
-	if (take > (size_t) cfg->max_articles) take = (size_t) cfg->max_articles;
+	size_t take = (size_t) (cfg->rule == RULE_ALL ? cfg->max_articles : cfg->rule_count);
 	for (size_t i = 0; i < nc && i < take; i++) cand[i]->in_rule = true;
 	free(cand);
 	int kept = 0;
@@ -701,10 +715,17 @@ static int fetch_images(ctx* c, rk_item* it, bool refresh)
 	return rc;
 }
 
-static void merge_remote_highlights(ctx* c, rk_item* it)
+/* Returns -1 when the server can't be reached. Until it works, the item stays marked stale. */
+static int merge_remote_highlights(ctx* c, rk_item* it)
 {
 	jval* arr = api_annotations(&c->api, it->id);
-	if (!arr) return;
+	if (!arr) {
+		int code = c->api.last.status;
+		slog(c, "highlights of %s: HTTP %d", it->id, code);
+		it->hl_stale = !(code == 404 || code == 405); /* gone, or no such thing here: don't keep asking */
+		return !code && http_unreachable(&c->api.last) ? -1 : 0;
+	}
+	it->hl_stale = false;
 	rk_highlights local, out = { 0 };
 	int           lock = hl_lock(c->st); /* after the network call: the reader may be waiting to save */
 	hl_load(c->st, it->id, &local);
@@ -745,6 +766,7 @@ static void merge_remote_highlights(ctx* c, rk_item* it)
 	hl_unlock(lock);
 	hl_free(&local);
 	hl_free(&out);
+	return 0;
 }
 
 /* 0 downloaded, 1 this article wouldn't come (retried next time), -1 the server can't be reached.
@@ -781,8 +803,9 @@ static int fetch_item(ctx* c, rk_item* it, bool refresh)
 	int rc = 0;
 	if (refresh || !c->cfg->download_images) it->image_tries = 0;
 	it->images_done = false;
+	it->hl_stale    = true;
 	if (c->cfg->download_images) rc = fetch_images(c, it, refresh);
-	if (!rc) merge_remote_highlights(c, it);
+	if (!rc) rc = merge_remote_highlights(c, it);
 	store_measure(c->st, it);
 	c->res->downloaded++;
 	return rc;
@@ -795,11 +818,11 @@ static int fetch(ctx* c)
 	for (size_t i = 0; i < st->count; i++) {
 		rk_item* it = &st->items[i];
 		bool     keep = sync_keep(it);
-		if (!keep && it->downloaded) {
+		if (!keep && it->downloaded && !store_is_open(st, it->id)) {
 			store_delete_files(st, it);
 			c->res->removed++;
 		}
-		if (keep && !it->downloaded && it->has_article) total++;
+		if (keep && !it->downloaded && it->has_article && !it->excluded) total++;
 	}
 	store_save(st);
 	bool* tried = calloc(st->count ? st->count : 1, sizeof(bool));
@@ -808,7 +831,7 @@ static int fetch(ctx* c)
 	for (int again = 0; again < 2; again++) {
 		for (size_t i = 0; i < st->count; i++) {
 			rk_item* it = &st->items[i];
-			if (!sync_keep(it) || !it->has_article || it->downloaded) continue;
+			if (!sync_keep(it) || !it->has_article || it->downloaded || it->excluded) continue;
 			if (!again && it->dl_failed) continue;
 			if (tried[i]) continue;
 			tried[i] = true;
@@ -859,7 +882,13 @@ static int check_library(ctx* c)
 	if (!code) return -1;
 	if (code == 401) { auth_failed(c, code); return -2; }
 	bool server = st->owner_server[0] && same_server(st->owner_server, c->cfg->server);
-	bool same   = !st->count || (server && (!account[0] || !strcmp(account, st->owner_account)));
+	bool known  = server && (!account[0] || !strcmp(account, st->owner_account));
+	bool same   = !st->count || known;
+	if (!st->count && st->owner_server[0] && !known) { /* nothing to lose, but ask the new one for everything */
+		st->sync_since[0] = st->rule_key[0] = '\0';
+		st->full_sync_at  = 0;
+		st->incremental   = 0;
+	}
 	if (!same) {
 		const char* ids[50];
 		size_t      n = 0, step = st->count / 50 + 1;
@@ -894,20 +923,20 @@ int sync_check_library(const rk_config* cfg, rk_store* st, const char* tmp_dir)
 static int refuse_other(ctx* c)
 {
 	int n = store_unsent(c->st);
-	fail(c, "This Kindle still has unsent changes in %d article%s for %s. To let them go and switch, connect again in Device â Server.",
+	fail(c, "This Kindle still has unsent changes in %d article%s for %s. To let them go and switch, connect again in Device → Server.",
 	     n, n == 1 ? "" : "s", c->st->owner_server[0] ? c->st->owner_server : "another account");
 	slog(c, "the library is for %s (%s), not %s", c->st->owner_server, c->st->owner_account, c->cfg->server);
 	return -2;
 }
 
-/* Refresh highlights from the server for articles changed since the last sync */
-static void refresh_highlights(ctx* c, char** prev_updated)
+/* Fetch the highlights of articles that changed in Readeck, now or in a sync that didn't get to it */
+static int refresh_highlights(ctx* c)
 {
 	for (size_t i = 0; i < c->st->count; i++) {
 		rk_item* it = &c->st->items[i];
-		if (!it->downloaded || !prev_updated[i]) continue;
-		if (strcmp(prev_updated[i], it->updated)) merge_remote_highlights(c, it);
+		if (it->downloaded && it->hl_stale && merge_remote_highlights(c, it)) return -1;
 	}
+	return 0;
 }
 
 static void count_pending(ctx* c)
@@ -967,13 +996,6 @@ int sync_run(const rk_config* cfg, rk_store* st, const char* tmp_dir, sync_statu
 	if (rc == -1) { offline(&c); count_pending(&c); store_save(st); return -1; }
 	if (rc) { count_pending(&c); return rc; }
 
-	char** prev = calloc(st->count ? st->count : 1, sizeof(char*));
-	size_t np   = st->count;
-	for (size_t i = 0; i < np; i++) prev[i] = strdup(st->items[i].updated);
-	/* map previous timestamps by id after pull reshuffles the array */
-	char** ids = calloc(np ? np : 1, sizeof(char*));
-	for (size_t i = 0; i < np; i++) ids[i] = strdup(st->items[i].id);
-
 	char key[300];
 	rule_summary(cfg, key, sizeof(key));
 	strncat(key, cfg->rule_collection, sizeof(key) - strlen(key) - 1);
@@ -982,18 +1004,10 @@ int sync_run(const rk_config* cfg, rk_store* st, const char* tmp_dir, sync_statu
 	if (rc == 0) rc = pull(&c, force_full);
 	if (rc == 0) {
 		snprintf(st->rule_key, sizeof(st->rule_key), "%s", key);
-		char** byidx = calloc(st->count ? st->count : 1, sizeof(char*));
-		for (size_t i = 0; i < st->count; i++)
-			for (size_t k = 0; k < np; k++)
-				if (!strcmp(ids[k], st->items[i].id)) byidx[i] = prev[k];
 		sync_apply_rule(cfg, st, (long) time(NULL));
-		refresh_highlights(&c, byidx);
-		free(byidx);
-		rc = fetch(&c);
+		rc = refresh_highlights(&c);
+		if (!rc) rc = fetch(&c);
 	}
-	for (size_t i = 0; i < np; i++) { free(prev[i]); free(ids[i]); }
-	free(prev);
-	free(ids);
 	if (rc == -1) { offline(&c); count_pending(&c); return -1; }
 	count_pending(&c);
 	if (!rc) {

@@ -33,5 +33,7 @@ void ui_hline(int x, int y, int w, int thick, uint8_t gray);
 void ui_progress(int x, int y, int w, int h, int pct);
 void ui_qr(const char* text, int x, int y, int size);
 int  ui_line_h(int px);
+/* the end of a text being typed, as much as fits in w: the cursor stays in sight */
+const char* ui_tail(const char* s, int w, uint8_t flags, int px);
 
 #endif

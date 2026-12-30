@@ -96,6 +96,21 @@ static bool tls_upgrade(const char* from, const char* to)
 	       b.port == 443 && !strcmp(a.host, b.host);
 }
 
+/* "Date: Wed, 30 Dec 2026 09:40:37 GMT" -> epoch, 0 if it isn't one */
+static time_t parse_date(const char* v)
+{
+	static const char MON[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+	char              mon[4] = "";
+	int               d, y, h, m, s;
+	while (*v == ' ' || *v == '\t') v++;
+	if (sscanf(v, "%*3s, %d %3s %d %d:%d:%d", &d, mon, &y, &h, &m, &s) != 6 || strlen(mon) != 3) return 0;
+	const char* at = strstr(MON, mon);
+	if (!at || (at - MON) % 3 || y < 2000 || y > 2200) return 0;
+	struct tm tm = { .tm_year = y - 1900, .tm_mon = (int) (at - MON) / 3, .tm_mday = d, .tm_hour = h, .tm_min = m, .tm_sec = s };
+	time_t    t  = timegm(&tm);
+	return t > 0 ? t : 0;
+}
+
 /* One curl run. With a token, curl doesn't follow redirects itself (older versions pass our
  * Authorization header on to any host): redirect gets the next address instead. */
 static int request_once(const http_ctx* ctx, const char* method, const char* url, const char* json_body,
@@ -116,6 +131,7 @@ static int request_once(const http_ctx* ctx, const char* method, const char* url
 	char        dest_tmp[1100];
 	snprintf(dest_tmp, sizeof(dest_tmp), "%s.part", dest);
 
+	resp->curl_exit = -1; /* until curl has run */
 	if (json_body) {
 		snprintf(body_path, sizeof(body_path), "%s/body.%d", ctx->tmp_dir, (int) getpid());
 		if (write_file_atomic(body_path, json_body, strlen(json_body))) return -1;
@@ -147,10 +163,16 @@ static int request_once(const http_ctx* ctx, const char* method, const char* url
 	cfg_line(&cfg, "connect-timeout", "15");
 
 	int in_pipe[2], out_pipe[2];
-	if (pipe(in_pipe) || pipe(out_pipe)) { sb_free(&cfg); return -1; }
+	if (pipe(in_pipe)) { sb_free(&cfg); return -1; }
+	if (pipe(out_pipe)) { close(in_pipe[0]); close(in_pipe[1]); sb_free(&cfg); return -1; }
 
 	pid_t pid = fork();
-	if (pid < 0) { sb_free(&cfg); return -1; }
+	if (pid < 0) {
+		close(in_pipe[0]); close(in_pipe[1]);
+		close(out_pipe[0]); close(out_pipe[1]);
+		sb_free(&cfg);
+		return -1;
+	}
 	if (pid == 0) {
 #ifdef __linux__
 		/* if we're killed mid-download, curl goes too, instead of finishing into a file nobody owns */
@@ -197,6 +219,7 @@ static int request_once(const http_ctx* ctx, const char* method, const char* url
 		for (char* l = hdrs; l && *l;) {
 			char* nl = strchr(l, '\n');
 			if (!strncasecmp(l, "total-count:", 12)) resp->total_count = atol(l + 12);
+			else if (!strncasecmp(l, "date:", 5)) resp->date = parse_date(l + 5);
 			else if (!strncasecmp(l, "bookmark-id:", 12)) {
 				const char* v = l + 12;
 				while (*v == ' ' || *v == '\t') v++;
@@ -237,8 +260,13 @@ int http_request(const http_ctx* ctx, const char* method, const char* url, const
                  const char* out_path, http_resp* resp)
 {
 	http_ctx c = *ctx;
-	char     at[4096], next[4096];
-	snprintf(at, sizeof(at), "%s", url);
+	char     at[8192], next[4096];
+	if ((size_t) snprintf(at, sizeof(at), "%s", url) >= sizeof(at)) { /* never ask for half an address */
+		memset(resp, 0, sizeof(*resp));
+		resp->total_count = -1;
+		resp->curl_exit   = 3; /* as curl says it: malformed URL */
+		return -1;
+	}
 	for (int hop = 0;; hop++) {
 		int rc = request_once(&c, method, at, json_body, out_path, resp, next, sizeof(next));
 		if (rc || !next[0] || hop >= 5) return rc;

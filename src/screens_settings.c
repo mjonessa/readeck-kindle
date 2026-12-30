@@ -22,6 +22,8 @@
 /* ------------------------------------------------------------ sync settings */
 
 static const int COUNTS[] = { 5, 10, 20, 30, 50, 75, 100, 150, 200, 300 };
+static const int LIMITS[] = { 100, 200, 300, 500, 750, 1000, 1500, 2000 }; /* "All": at most */
+#define NLIMITS ((int) (sizeof(LIMITS) / sizeof(LIMITS[0])))
 #define NCOUNTS ((int) (sizeof(COUNTS) / sizeof(COUNTS[0])))
 
 static int count_pool(void)
@@ -62,12 +64,13 @@ void ss_draw(void)
 	const char* modes[4] = { "Newest", "Oldest", "Random", "All" };
 	ui_segmented(x, y, w, bh, modes, 4, (int) A.cfg.rule, S(15), A_SS_MODE);
 	y += bh + gap;
-	if (A.cfg.rule != RULE_ALL) {
-		gfx_text(x, y + (bh - lab) / 2, w / 2, "How many", 0, lab, AL_LEFT);
+	{
+		bool all = A.cfg.rule == RULE_ALL;
+		gfx_text(x, y + (bh - lab) / 2, w / 2, all ? "At most (the newest)" : "How many", 0, lab, AL_LEFT);
 		int bx = x + w - S(56) * 2 - S(72);
 		ui_button(bx, y, S(56), bh, "\xE2\x88\x92", BTN_OUTLINE, S(20), A_SS_DEC, 0);
 		char n[16];
-		snprintf(n, sizeof(n), "%d", A.cfg.rule_count);
+		snprintf(n, sizeof(n), "%d", all ? A.cfg.max_articles : A.cfg.rule_count);
 		gfx_frame(bx + S(54), y, S(76), bh, S(2), 0x00);
 		gfx_text(bx + S(56), y + (bh - S(19)) / 2, S(72), n, TX_BOLD, S(19), AL_CENTER);
 		ui_button(bx + S(128), y, S(56), bh, "+", BTN_OUTLINE, S(20), A_SS_INC, 0);
@@ -108,7 +111,7 @@ void ss_draw(void)
 	toggle_btn(x + w - S(210), y, S(210), bh, A.cfg.show_end_screen ? "Show end screen" : "End screen off",
 	           A.cfg.show_end_screen, A_SS_ENDSCREEN);
 	y += bh + S(6);
-	const char* fin[3] = { "Read + archive", "Mark read", "Leave as is" };
+	const char* fin[3] = { "Read + archive", "Read + keep", "Leave as is" };
 	ui_segmented(x, y, w, bh, fin, 3, (int) A.cfg.finish, S(14), A_SS_FINISH);
 	y += bh + S(4);
 	gfx_text(x, y, w,
@@ -126,7 +129,9 @@ void ss_draw(void)
 	/* preview + sync now */
 	int  fy = G.H - S(76);
 	ui_hline(0, fy, G.W, S(2), 0x00);
-	int  pool = count_pool(), kept = A.cfg.rule == RULE_ALL ? pool : (pool < A.cfg.rule_count ? pool : A.cfg.rule_count);
+	int  most = A.cfg.rule == RULE_ALL ? A.cfg.max_articles : A.cfg.rule_count;
+	int  pool = count_pool(), kept = pool < most ? pool : most;
+	bool capped = A.cfg.rule == RULE_ALL && pool > most;
 	int  pinned = 0, inprog = 0;
 	for (size_t i = 0; i < A.st.count; i++) {
 		rk_item* it = &A.st.items[i];
@@ -138,7 +143,7 @@ void ss_draw(void)
 	if (A.cfg.rule_collection[0] && !pool)
 		snprintf(pv, sizeof(pv), "Keeps %s, plus %d pinned and %d in progress. Sync to read the collection.", rule, pinned, inprog);
 	else if (A.st.count)
-		snprintf(pv, sizeof(pv), "Keeps %d (%s) of %d, plus %d pinned and %d in progress.", kept, rule, pool, pinned, inprog);
+		snprintf(pv, sizeof(pv), "Keeps %d%s (%s) of %d, plus %d pinned and %d in progress.", kept, capped ? ", your limit," : "", rule, pool, pinned, inprog);
 	else snprintf(pv, sizeof(pv), "Keeps %s, plus pinned and in-progress articles. Sync to see numbers.", rule);
 	gfx_text_box(x, fy + S(12), w - S(150), S(56), pv, 0, S(14), false, false);
 	ui_button(G.W - S(24) - S(130), fy + S(14), S(130), S(48), "Sync now", BTN_PRIMARY, S(16), A_SS_SYNCNOW, 0);
@@ -180,8 +185,7 @@ static void collections_open(void)
 	json_free(A.colls);
 	A.colls = NULL;
 	app_status("Asking Readeck for your collections\xE2\x80\xA6");
-	bool on = false;
-	if (!dev_wifi_ensure(30, &on, app_status)) {
+	if (!app_wifi()) {
 		snprintf(A.coll_msg, sizeof(A.coll_msg), "Wi-Fi isn't connected. Collections are listed live from the server.");
 	} else {
 		api_ctx a;
@@ -191,6 +195,7 @@ static void collections_open(void)
 			snprintf(A.coll_msg, sizeof(A.coll_msg),
 			         a.last.status ? "Readeck answered HTTP %d for collections." : "Couldn't reach your Readeck server.", a.last.status);
 	}
+	app_wifi_done();
 	A.ov = OV_COLLECTION;
 }
 
@@ -219,13 +224,17 @@ void ss_action(const hit* h)
 	case A_SS_DEVICE: app_set_screen(SCR_DEVICE); return;
 	case A_SS_MODE: A.cfg.rule = (rule_mode) h->arg; break;
 	case A_SS_DEC:
-	case A_SS_INC:
-		for (i = 0; i < NCOUNTS && COUNTS[i] < A.cfg.rule_count; i++) {}
-		i += h->action == A_SS_INC ? (i < NCOUNTS && COUNTS[i] == A.cfg.rule_count ? 1 : 0) : -1;
+	case A_SS_INC: {
+		bool       all = A.cfg.rule == RULE_ALL;
+		const int* v   = all ? LIMITS : COUNTS;
+		int        n = all ? NLIMITS : NCOUNTS, *cur = all ? &A.cfg.max_articles : &A.cfg.rule_count;
+		for (i = 0; i < n && v[i] < *cur; i++) {}
+		i += h->action == A_SS_INC ? (i < n && v[i] == *cur ? 1 : 0) : -1;
 		if (i < 0) i = 0;
-		if (i >= NCOUNTS) i = NCOUNTS - 1;
-		A.cfg.rule_count = COUNTS[i];
+		if (i >= n) i = n - 1;
+		*cur = v[i];
 		break;
+	}
 	case A_SS_POOL: A.cfg.pool = (rule_pool) h->arg; break;
 	case A_SS_LABEL: A.label_for = LABEL_FOR_RULE; A.label_page = 0; A.ov = OV_LABEL_PICK; break;
 	case A_SS_FAVS: A.cfg.rule_favs = !A.cfg.rule_favs; break;
@@ -258,7 +267,7 @@ static void storage(size_t* text, size_t* img)
 		rk_item* it = &A.st.items[i];
 		if (!it->downloaded) continue;
 		char p[1200];
-		struct stat sb;
+		struct stat sb = { 0 };
 		store_article_path(&A.st, it->id, p, sizeof(p));
 		if (!stat(p, &sb)) *text += (size_t) sb.st_size;
 		size_t total = store_measure(&A.st, it);
@@ -371,8 +380,7 @@ static void check_update(void)
 		return;
 	}
 	app_status("Checking for updates\xE2\x80\xA6");
-	bool on = false;
-	if (!dev_wifi_ensure(30, &on, app_status)) { snprintf(dv_msg, sizeof(dv_msg), "Wi-Fi isn't connected."); return; }
+	if (!app_wifi()) { snprintf(dv_msg, sizeof(dv_msg), "Wi-Fi isn't connected."); return; }
 	http_ctx h = { .curl_path = A.cfg.curl, .tmp_dir = A.tmp, .timeout_s = 30 };
 	char     url[600];
 	snprintf(url, sizeof(url), "https://api.github.com/repos/%s/releases/latest", A.cfg.update_repo);
@@ -491,7 +499,7 @@ void dv_action(const hit* h)
 		break;
 	case A_DV_EXIT: A.cfg.exit_to_home = h->arg == 0; break;
 	case A_DV_WIFI: A.cfg.wifi_off_after_sync = !A.cfg.wifi_off_after_sync; break;
-	case A_DV_UPDATE: check_update(); break;
+	case A_DV_UPDATE: check_update(); app_wifi_done(); break;
 	case A_DV_RELAUNCH: {
 		/* readeck.sh swaps in the staged files after we exit; this flag tells it to start us again
 		 * straight away instead of handing the screen back to the Kindle */
@@ -556,7 +564,7 @@ static void field(int x, int y, int w, const char* label, const char* value, boo
 		if (n > 6) snprintf(shown, sizeof(shown), "%.4s\xE2\x80\xA6%s (%zu characters)", value, value + n - 2, n);
 		else snprintf(shown, sizeof(shown), "%s", value);
 	} else snprintf(shown, sizeof(shown), "%s", value);
-	int tw = gfx_text(x + S(12), y + (h - S(17)) / 2, w - S(30), shown, 0, S(17), AL_LEFT);
+	int tw = gfx_text(x + S(12), y + (h - S(17)) / 2, w - S(30), focus ? ui_tail(shown, w - S(30), 0, S(17)) : shown, 0, S(17), AL_LEFT);
 	if (focus) gfx_fill(x + S(12) + tw + S(2), y + S(12), 2, h - S(24), 0x00);
 	ui_hit(x, y - S(22), w, h + S(22), act, arg);
 }
@@ -637,7 +645,7 @@ void keyboard_type(char* buf, size_t n, int key)
 void server_draw(void)
 {
 	const char* back = A.prev_screen == SCR_DEVICE ? "\xE2\x80\xB9 Device" : "\xE2\x80\xB9 Library";
-	int y = ui_header("Server", A.cfg.token[0] ? back : NULL, A_SV_BACK, NULL, 0, NULL, NULL);
+	int y = ui_header("Server", back, A_SV_BACK, NULL, 0, NULL, NULL);
 	int x = S(24), w = G.W - S(48);
 	y += S(14);
 	bool kb = A.srv_stage == 0;
@@ -751,8 +759,7 @@ static void connect(void)
 	if (A.srv_stage == 3) A.srv_stage = 0; /* a new address from the phone while we were asking */
 	if (app_syncing()) { snprintf(A.srv_msg, sizeof(A.srv_msg), "A sync is running. Try again when it finishes."); return; }
 	app_status("Contacting your server\xE2\x80\xA6");
-	bool on = false;
-	if (!dev_wifi_ensure(30, &on, app_status)) { snprintf(A.srv_msg, sizeof(A.srv_msg), "Wi-Fi didn't connect."); return; }
+	if (!app_wifi()) { snprintf(A.srv_msg, sizeof(A.srv_msg), "Wi-Fi didn't connect."); return; }
 	api_ctx a;
 	rk_config tmp = A.cfg;
 	snprintf(tmp.server, sizeof(tmp.server), "%s", A.srv_server);
@@ -800,10 +807,8 @@ void server_fd(void)
 	input_watch_fd(setupd_fd()); /* the open connection while it's mid-request, else the listener */
 	if (!got) return;
 	snprintf(A.srv_server, sizeof(A.srv_server), "%s", sv);
-	if (tok[0]) {
-		snprintf(A.srv_token, sizeof(A.srv_token), "%s", tok);
-		A.srv_use_token = true;
-	}
+	snprintf(A.srv_token, sizeof(A.srv_token), "%s", tok);
+	A.srv_use_token = tok[0] != '\0'; /* left empty: approve it in Readeck, as the page says */
 	snprintf(A.srv_msg, sizeof(A.srv_msg), "Received from your phone. Connecting\xE2\x80\xA6");
 	app_redraw(false);
 	connect();
@@ -813,7 +818,11 @@ void server_fd(void)
 void server_action(const hit* h)
 {
 	switch (h->action) {
-	case A_SV_BACK: server_close(); app_set_screen(A.prev_screen == SCR_DEVICE ? SCR_DEVICE : SCR_LIBRARY); return;
+	case A_SV_BACK:
+		server_close();
+		app_set_screen(A.prev_screen == SCR_DEVICE ? SCR_DEVICE : SCR_LIBRARY);
+		app_wifi_done();
+		return;
 	case A_SV_FOCUS: A.srv_focus = h->arg; break;
 	case A_SV_TOGGLE_TOKEN: A.srv_use_token = !A.srv_use_token; A.srv_focus = A.srv_use_token ? 1 : 0; A.srv_msg[0] = 0; break;
 	case A_SV_CONNECT: connect(); break;

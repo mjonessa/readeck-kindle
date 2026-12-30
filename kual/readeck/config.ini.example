@@ -10,13 +10,14 @@
 # Sync rule: newest | oldest | random | all, how many, and from: unread | reading | all
 # rule = newest
 # rule_count = 50
+# max_articles = 300      # rule = all: at most this many, the newest
 # pool = unread
 # rule_label =
 # rule_favs = false
 # shuffle = sync          # random only: sync | daily | never
 # download_images = true
 
-# End of article: archive | read | none
+# End of article: archive | read (marks it read and pins it) | none (keeps your place)
 # finish = archive
 # show_end_screen = true
 

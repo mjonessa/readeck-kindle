@@ -46,7 +46,7 @@ int    ts_layout_doc(const doc* d, const ts_params* p, ts_layout* out);
 void   ts_free(ts_layout* l);
 double ts_page_fraction(const doc* d, const ts_layout* l, size_t page);
 size_t ts_page_for_fraction(const doc* d, const ts_layout* l, double frac);
-size_t ts_page_for_block(const ts_layout* l, size_t block);
+size_t ts_page_for_pos(const ts_layout* l, uint32_t block, uint32_t off); /* the page this bit of text is on */
 
 /* Draw one page. hl_cb returns a hatch kind (0-3) for text at (block, off) or -1 */
 typedef int (*ts_hl_cb)(void* u, uint32_t block, uint32_t off);

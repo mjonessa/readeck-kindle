@@ -1,6 +1,7 @@
 #include "json.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -319,9 +320,10 @@ int write_file_atomic(const char* path, const char* data, size_t len)
 	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 	FILE* f = fopen(tmp, "wb");
 	if (!f) return -1;
-	if (fwrite(data, 1, len, f) != len) { fclose(f); unlink(tmp); return -1; }
-	fflush(f);
-	fsync(fileno(f));
-	fclose(f);
-	return rename(tmp, path);
+	/* a full disk may only show at the flush: never let a short file replace a good one */
+	bool ok = fwrite(data, 1, len, f) == len && !fflush(f);
+	if (ok && fsync(fileno(f)) && errno != EINVAL && errno != ENOTSUP) ok = false;
+	if (fclose(f)) ok = false;
+	if (!ok || rename(tmp, path)) { unlink(tmp); return -1; }
+	return 0;
 }

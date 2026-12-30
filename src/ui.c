@@ -33,6 +33,15 @@ const hit* ui_find(int x, int y)
 	return NULL;
 }
 
+const char* ui_tail(const char* s, int w, uint8_t flags, int px)
+{
+	while (*s && gfx_text_width(s, flags, px) > w) {
+		s++;
+		while ((*s & 0xC0) == 0x80) s++;
+	}
+	return s;
+}
+
 int ui_line_h(int px) { return px * 135 / 100; }
 
 void ui_button(int x, int y, int w, int h, const char* label, btn_style st, int px, int action, int arg)

@@ -46,6 +46,12 @@ static bool down, held, moved;
 static int  rx, ry, x0, y0, lx, ly;
 static long t_down;
 
+/* What one read() brought from one device. An event we return ends the look through it, and the rest
+ * waits here: a finger lifted while the screen was still repainting comes in the same read as the
+ * drag before it, and used to get lost. */
+static struct input_event ie[64];
+static int                ie_n, ie_i, ie_fd = -1;
+
 static long now_ms(void)
 {
 	struct timespec ts;
@@ -75,6 +81,7 @@ static FILE* power_open(void)
 	close(fds[1]);
 	fcntl(fds[0], F_SETFD, FD_CLOEXEC);
 	FILE* f = fdopen(fds[0], "r");
+	if (f) setvbuf(f, NULL, _IONBF, 0); /* or poll() doesn't see a second line that came along with the first */
 	if (!f) { close(fds[0]); kill(pid, SIGTERM); waitpid(pid, NULL, 0); return NULL; }
 	power_pid = pid;
 	return f;
@@ -284,6 +291,90 @@ static in_event script_event(void)
 	}
 }
 
+static bool lifts(const struct input_event* e)
+{
+	return (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID && e->value < 0) ||
+	       (e->type == EV_KEY && e->code == BTN_TOUCH && !e->value);
+}
+
+static bool presses(const struct input_event* e)
+{
+	return (e->type == EV_ABS && e->code == ABS_MT_TRACKING_ID && e->value >= 0) ||
+	       (e->type == EV_KEY && e->code == BTN_TOUCH && e->value);
+}
+
+/* Is there another whole tap in what's been read? Someone tapping again because nothing seemed to
+ * happen means one tap, not a second one on whatever is there by then ("Get" would undo itself). */
+static bool tapped_again(void)
+{
+	bool pressed = false;
+	for (int i = ie_i; i < ie_n; i++) {
+		if (presses(&ie[i])) pressed = true;
+		else if (pressed && lifts(&ie[i])) return true;
+	}
+	return false;
+}
+
+static void press(void)
+{
+	down = true;
+	held = moved = false;
+	t_down       = now_ms();
+	x0           = -1;
+}
+
+/* Go on with the events read so far, up to the next gesture. false: none left. */
+static bool next_event(in_event* ev)
+{
+	bool drag = false;
+	while (ie_i < ie_n) {
+		const struct input_event* e = &ie[ie_i];
+		if (drag && lifts(e)) break; /* where the finger got to first, then that it's gone */
+		ie_i++;
+		if (e->type == EV_KEY && e->value == 1 && ie_fd != touch_fd) {
+			bool fwd  = e->code == KEY_PG_FWD_A || e->code == KEY_PG_FWD_B || e->code == KEY_PAGEDOWN;
+			bool back = e->code == KEY_PG_BACK_A || e->code == KEY_PG_BACK_B || e->code == KEY_PAGEUP;
+			/* the setting is for portrait. Turned a quarter counter-clockwise (the Oasis 3's landscape)
+			 * or upside down, the grip buttons end up in reverse order (the upper one lands on the
+			 * right), so flip them; a clockwise turn keeps them in order. */
+			bool flip = keys_swapped != (rot == 2 || rot == 3);
+			if (flip) { bool t = fwd; fwd = back; back = t; }
+			if (fwd || back) { ev->kind = fwd ? IN_KEY_FWD : IN_KEY_BACK; return true; }
+		} else if (down && lifts(e)) {
+			down = false;
+			if (x0 < 0) { map(rx, ry, &x0, &y0); lx = x0; ly = y0; }
+			int dx = lx - x0, dy = ly - y0;
+			ev->x = x0;
+			ev->y = y0;
+			if (held) { ev->kind = IN_HOLD_END; ev->x = lx; ev->y = ly; }
+			else if (moved && (abs(dx) > 120 || abs(dy) > 120)) { ev->kind = IN_SWIPE; ev->dx = dx; ev->dy = dy; }
+			else if (tapped_again()) continue;
+			else ev->kind = IN_TAP;
+			return true;
+		} else if (e->type == EV_ABS) {
+			if (e->code == ABS_MT_POSITION_X || e->code == ABS_X) rx = e->value;
+			else if (e->code == ABS_MT_POSITION_Y || e->code == ABS_Y) ry = e->value;
+			else if (e->code == ABS_MT_TRACKING_ID && e->value >= 0 && !down) press(); /* a new finger */
+		} else if (e->type == EV_KEY && e->code == BTN_TOUCH) {
+			if (e->value && !down) press();
+		} else if (e->type == EV_SYN && e->code == SYN_REPORT && down) {
+			int mx, my;
+			map(rx, ry, &mx, &my);
+			if (x0 < 0) { x0 = mx; y0 = my; lx = mx; ly = my; }
+			if (abs(mx - x0) > SLOP || abs(my - y0) > SLOP) moved = true;
+			if (held && (abs(mx - lx) > 8 || abs(my - ly) > 8)) {
+				drag  = true; /* the last one read is enough: each costs a repaint */
+				ev->x = mx;
+				ev->y = my;
+			}
+			lx = mx;
+			ly = my;
+		}
+	}
+	if (drag) ev->kind = IN_DRAG;
+	return drag;
+}
+
 in_event input_wait(int timeout_ms)
 {
 	in_event ev;
@@ -299,6 +390,7 @@ in_event input_wait(int timeout_ms)
 		}
 		return script_event();
 	}
+	if (next_event(&ev)) return ev;
 	long deadline = timeout_ms >= 0 ? now_ms() + timeout_ms : -1;
 	for (;;) {
 		int n = ndev;
@@ -362,54 +454,11 @@ in_event input_wait(int timeout_ms)
 				}
 				continue;
 			}
-			struct input_event ie[64];
-			ssize_t            got = read(pfd[i].fd, ie, sizeof(ie));
-			for (ssize_t k = 0; k < got / (ssize_t) sizeof(ie[0]); k++) {
-				struct input_event* e = &ie[k];
-				if (e->type == EV_KEY && e->value == 1 && pfd[i].fd != touch_fd) {
-					bool fwd  = e->code == KEY_PG_FWD_A || e->code == KEY_PG_FWD_B || e->code == KEY_PAGEDOWN;
-					bool back = e->code == KEY_PG_BACK_A || e->code == KEY_PG_BACK_B || e->code == KEY_PAGEUP;
-					/* the setting is for portrait. Turned a quarter counter-clockwise (the Oasis 3's landscape)
-					 * or upside down, the grip buttons end up in reverse order (the upper one lands on the
-					 * right), so flip them; a clockwise turn keeps them in order. */
-					bool flip = keys_swapped != (rot == 2 || rot == 3);
-					if (flip) { bool t = fwd; fwd = back; back = t; }
-					if (fwd) ev.kind = IN_KEY_FWD;
-					else if (back) ev.kind = IN_KEY_BACK;
-				} else if (e->type == EV_ABS) {
-					if (e->code == ABS_MT_POSITION_X || e->code == ABS_X) rx = e->value;
-					else if (e->code == ABS_MT_POSITION_Y || e->code == ABS_Y) ry = e->value;
-					else if (e->code == ABS_MT_TRACKING_ID) {
-						if (e->value >= 0 && !down) { down = true; held = moved = false; t_down = now_ms(); x0 = -1; }
-						else if (e->value < 0 && down) { down = false; ev.kind = IN_TAP; }
-					}
-				} else if (e->type == EV_KEY && e->code == BTN_TOUCH) {
-					if (e->value && !down) { down = true; held = moved = false; t_down = now_ms(); x0 = -1; }
-					else if (!e->value && down) { down = false; ev.kind = IN_TAP; }
-				} else if (e->type == EV_SYN && e->code == SYN_REPORT && down) {
-					int mx, my;
-					map(rx, ry, &mx, &my);
-					if (x0 < 0) { x0 = mx; y0 = my; lx = mx; ly = my; }
-					if (abs(mx - x0) > SLOP || abs(my - y0) > SLOP) moved = true;
-					if (held && (abs(mx - lx) > 8 || abs(my - ly) > 8)) {
-						lx = mx; ly = my;
-						ev.kind = IN_DRAG; ev.x = mx; ev.y = my;
-						return ev;
-					}
-					lx = mx; ly = my;
-				}
-			}
-			if (ev.kind == IN_TAP) {
-				if (x0 < 0) { map(rx, ry, &x0, &y0); lx = x0; ly = y0; }
-				int ex = lx, ey = ly;
-				int dx = ex - x0, dy = ey - y0;
-				if (held) { ev.kind = IN_HOLD_END; ev.x = ex; ev.y = ey; return ev; }
-				if (moved && (abs(dx) > 120 || abs(dy) > 120)) { ev.kind = IN_SWIPE; ev.dx = dx; ev.dy = dy; ev.x = x0; ev.y = y0; return ev; }
-				ev.x = x0;
-				ev.y = y0;
-				return ev;
-			}
-			if (ev.kind != IN_NONE) return ev;
+			ssize_t got = read(pfd[i].fd, ie, sizeof(ie));
+			ie_n        = got > 0 ? (int) (got / (ssize_t) sizeof(ie[0])) : 0;
+			ie_i        = 0;
+			ie_fd       = pfd[i].fd;
+			if (next_event(&ev)) return ev;
 		}
 	}
 }

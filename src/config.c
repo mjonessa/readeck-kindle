@@ -57,6 +57,9 @@ void config_normalise_server(char* s)
 	while (n && (isspace((unsigned char) tmp[n - 1]) || tmp[n - 1] == '/')) tmp[--n] = '\0';
 	if (n >= 4 && !strcmp(tmp + n - 4, "/api")) tmp[n -= 4] = '\0';
 	while (n && tmp[n - 1] == '/') tmp[--n] = '\0';
+	/* a phone's keyboard makes it "Https://" */
+	for (size_t i = 0; i < 5 && (!strncasecmp(tmp, "http://", 7) || !strncasecmp(tmp, "https://", 8)); i++)
+		tmp[i] = (char) tolower((unsigned char) tmp[i]);
 	if (n && strncmp(tmp, "http://", 7) && strncmp(tmp, "https://", 8)) {
 		char t2[512];
 		snprintf(t2, sizeof(t2), "https://%s", tmp);
@@ -124,7 +127,7 @@ static const field FIELDS[] = {
 	F_STR(data_dir, false),     F_STR(own_font, true),      F_STR(kindle_font, true), F_STR(kindle_fonts_dir, false),      F_ENUM(rule, RULES),      F_INT(rule_count, true),
 	F_ENUM(pool, POOLS),        F_STR(rule_label, true),    F_STR(rule_collection, true), F_STR(rule_collection_name, true),
 	F_INT(sync_open_after_min, true),    F_BOOL(rule_favs, true),  F_ENUM(shuffle, SHUFFLES),
-	F_BOOL(sync_on_start, true), F_BOOL(sync_on_exit, true), F_INT(max_articles, false), F_BOOL(download_images, true),
+	F_BOOL(sync_on_start, true), F_BOOL(sync_on_exit, true), F_INT(max_articles, true), F_BOOL(download_images, true),
 	F_ENUM(finish, FINISHES),   F_BOOL(show_end_screen, true), F_ENUM(sort, SORTS),   F_ENUM(font, FONTS),
 	F_INT(font_size_pt, true),  F_ENUM(spacing, SPACINGS),  F_ENUM(margins, MARGINS), F_BOOL(justify, true),
 	F_BOOL(dark, true),         F_ENUM(orient, ORIENTS),    F_INT(landscape_cols, true), F_BOOL(swap_page_keys, true),
@@ -245,12 +248,24 @@ int settings_save(const rk_config* c)
 
 	snprintf(p, sizeof(p), "%s/token", c->data_dir);
 	if (c->token[0]) {
-		int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-		if (fd >= 0) {
-			ssize_t w = write(fd, c->token, strlen(c->token));
-			(void) w;
-			fchmod(fd, 0600);
-			close(fd);
+		/* settings are saved often, the token hardly ever changes: leave it alone then, and swap a
+		 * new one in whole, so a hard restart can't lose the sign-in */
+		char* had  = read_file(p, NULL);
+		bool  same = had && !strcmp(had, c->token);
+		free(had);
+		if (!same) {
+			char tmp[1200];
+			snprintf(tmp, sizeof(tmp), "%s.tmp", p);
+			unlink(tmp);
+			int    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+			size_t n  = strlen(c->token);
+			bool   ok = fd >= 0 && write(fd, c->token, n) == (ssize_t) n;
+			if (fd >= 0) {
+				fchmod(fd, 0600);
+				fsync(fd);
+				if (close(fd)) ok = false;
+			}
+			if (!ok || rename(tmp, p)) { unlink(tmp); rc = -1; }
 		}
 	} else {
 		unlink(p);

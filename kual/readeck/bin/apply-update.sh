@@ -32,7 +32,7 @@ rm -rf "$PREV" && mkdir -p "$PREV" || exit 3
 (cd "$BASE" && find . -type f) | while read -r f; do
 	keep "$f" && continue
 	mkdir -p "$PREV/$(dirname "$f")" && cp -p "$BASE/$f" "$PREV/$f" || exit 1
-done || exit 3
+done || { rm -rf "$PREV" "$S"; exit 3; } # half a copy is no use: "Undo last update" would restore from it
 
 # 2. drop what the new version doesn't ship
 (cd "$BASE" && find . -type f) | while read -r f; do
