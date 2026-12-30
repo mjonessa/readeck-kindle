@@ -75,7 +75,7 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
 - **Device settings**:
   - server status;
   - storage (text vs images), with clear images / clear all;
-  - background sync while the Kindle sleeps (experimental). Switching it on also starts the helper whenever the Kindle boots (an upstart job, `/etc/upstart/readeck-sync.conf`); switching it Off removes that job;
+  - background sync while the Kindle sleeps (experimental). The Kindle is kept awake until the sync is done, and a sync that fails is tried again after 10, 30 and 60 minutes. Switching it on also starts the helper whenever the Kindle boots (an upstart job, `/etc/upstart/readeck-sync.conf`); switching it Off removes that job;
   - Wi-Fi off after a sync, or after leaving Browse, if Readeck was what turned it on;
   - where Exit takes you;
   - **Check for update**: installs the latest [GitHub release](https://github.com/mjonessa/readeck-kindle/releases) over Wi-Fi, keeping your library and settings. Once it's installed the button becomes **Relaunch**, which restarts Readeck on the new version. Release builds check the repo they were built from; `update_repo` in config.ini overrides it.

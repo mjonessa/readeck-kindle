@@ -571,4 +571,44 @@ rule_count = 9
 max_articles = 7"
 [ "$(runn >/dev/null; "$CLI" "$N" list | wc -l | tr -d ' ')" = 9 ] || fail "the limit for all cut rule_count"
 
+echo "35. background sync while asleep: kept awake, tried again when it fails, Wi-Fi put back"
+BG="$T/bg"; FAKE="$BG/fake"; LIPC="$BG/lipc.log"
+mkdir -p "$BG/readeck/bin" "$BG/readeck/data" "$FAKE" "$BG/run"
+cp "$(dirname "$0")/../kual/readeck/bin/scheduler.sh" "$(dirname "$0")/../kual/readeck/bin/awake.sh" "$BG/readeck/bin/"
+echo 6h >"$BG/readeck/data/schedule"
+# a Kindle of files: the time is in $BG/now, what's set goes to lipc.log, events come from events.sh
+cat >"$FAKE/date" <<EOF
+#!/bin/sh
+cat "$BG/now"
+EOF
+cat >"$FAKE/lipc-set-prop" <<EOF
+#!/bin/sh
+shift; echo "\$2 \$3" >>"$LIPC"
+EOF
+cat >"$FAKE/lipc-get-prop" <<EOF
+#!/bin/sh
+case "\$2" in cmState) echo CONNECTED ;; *) echo 0 ;; esac
+EOF
+cat >"$FAKE/lipc-wait-event" <<EOF
+#!/bin/sh
+wait_for() { n=0; until [ "\$(grep -c "\$1" "$LIPC")" -ge "\$2" ] || [ \$n -gt 100 ]; do sleep 0.1; n=\$((n + 1)); done; }
+echo readyToSuspend; wait_for rtcWakeup 1
+echo 21590 >"$BG/now"; echo wakeupFromSuspend; echo readyToSuspend; wait_for rtcWakeup 2 # too early
+k=1
+for t in 21600 22200 24000; do echo \$t >"$BG/now"; echo wakeupFromSuspend; wait_for "preventScreenSaver 0" \$k; k=\$((k + 1)); done
+EOF
+cat >"$BG/readeck/bin/rk-cli" <<EOF
+#!/bin/sh
+echo "SYNC at \$(cat "$BG/now")" >>"$LIPC"; sleep 0.2
+[ "\$(cat "$BG/now")" = 24000 ]
+EOF
+touch "$LIPC"; chmod +x "$FAKE"/* "$BG/readeck/bin/rk-cli"
+echo 20000 >"$BG/now"
+PATH="$FAKE:$PATH" RK_RUN_DIR="$BG/run" sh "$BG/readeck/bin/scheduler.sh"
+[ "$(grep SYNC "$LIPC" | tr '\n' ' ')" = "SYNC at 21600 SYNC at 22200 SYNC at 24000 " ] || fail "background sync times: $(cat "$LIPC")"
+[ "$(grep rtcWakeup "$LIPC" | tr '\n' ' ')" = "rtcWakeup 1600 rtcWakeup 60 rtcWakeup 600 rtcWakeup 1800 rtcWakeup 19200 " ] || fail "wake-ups asked for: $(cat "$LIPC")"
+[ "$(grep -c "preventScreenSaver 1" "$LIPC")" = 3 ] && grep -q deferSuspend "$LIPC" || fail "not kept awake: $(cat "$LIPC")"
+[ "$(tail -1 "$LIPC")" = "preventScreenSaver 0" ] || fail "left awake: $(tail -3 "$LIPC")"
+[ "$(grep -c "wirelessEnable 0" "$LIPC")" = 3 ] || fail "Wi-Fi left on"
+
 echo "all sync tests passed"

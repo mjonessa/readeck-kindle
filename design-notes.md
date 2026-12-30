@@ -79,6 +79,8 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 
 ## Background sync (experimental)
 - `bin/scheduler.sh` asks powerd to wake the Kindle at the next slot (nightly 03:00, or every 6 h) with `rtcWakeup`. On that wake it turns Wi-Fi on, runs `rk-cli sync` and turns Wi-Fi off again. It skips while the app is open.
+- **Kept awake** (`bin/awake.sh`, also used by the KUAL "Sync in background"): a wake by `rtcWakeup` goes back to sleep within a minute or so. `preventScreenSaver 1` holds powerd in Active, and `deferSuspend` is repeated every 3 s because powerd only listens to it in "Ready to Suspend". The loop ends by itself if the script it works for is killed. In the app, sync progress resets the idle timer instead (`dev_poke_idle`).
+- **A failed sync** is tried again after 10, 30 and 60 minutes, if that's before the next slot. "The library is in use" (exit 3) isn't a failure.
 - The launcher starts it when the app exits. While it's switched on, `bin/bootjob.sh` also installs `/etc/upstart/readeck-sync.conf` (`start on started lab126_gui`), which starts it at boot. The helper is the job's main process (`exec`): upstart (0.6.6 on FW 5.17) kills whatever a finished task leaves running. Installing remounts the root filesystem read-write for the one file (`mntroot rw`/`ro`). Switching background sync Off removes the job. The job checks that the extension and the setting are still there, so a leftover job after deleting the extension does nothing.
 
 ## Readeck API used

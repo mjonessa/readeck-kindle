@@ -167,11 +167,6 @@ void dev_poke_idle(bool force)
 	if (dev_is_kindle() && system("lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 >/dev/null 2>&1 &")) {}
 }
 
-void dev_prevent_sleep(bool prevent)
-{
-	if (dev_is_kindle()) lipc_set_int("com.lab126.powerd", "preventScreenSaver", prevent ? 1 : 0);
-}
-
 int dev_model(char* out, size_t n)
 {
 	if (fake()) { snprintf(out, n, "Kindle Oasis"); return 0; }

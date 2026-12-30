@@ -591,6 +591,7 @@ static void bg_merge_and_finish(void)
 /* progress lines from the child: "done\ttotal\tmessage\n" */
 static void bg_read(void)
 {
+	if (!A.asleep) dev_poke_idle(false); /* a long first sync isn't cut short by the idle timer */
 	for (;;) {
 		ssize_t n = read(bg_fd, bg_buf + bg_len, sizeof(bg_buf) - 1 - bg_len);
 		if (n > 0) {
