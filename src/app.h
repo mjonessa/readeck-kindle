@@ -6,6 +6,7 @@
 #include "config.h"
 #include "html.h"
 #include "input.h"
+#include "search.h"
 #include "store.h"
 #include "sync.h"
 #include "typeset.h"
@@ -38,12 +39,12 @@ typedef enum {
 	OV_SELECT,      /* highlight toolbar */
 	OV_KEYBOARD,    /* note editor in the reader */
 	OV_COLLECTION,  /* pick a Readeck collection for the sync rule */
-	OV_INPUT,       /* Browse: type a search or a link to save */
+	OV_INPUT,       /* type a search or a link to save (library, Browse, Contents) */
 	OV_FONT,        /* reader: pick a font (DejaVu, the Kindle's, My fonts) */
 } overlay_id;
 
 enum { LABEL_FOR_RULE = 1, LABEL_FOR_BROWSE, LABEL_FOR_ITEM, LABEL_FOR_LIBRARY };
-enum { INPUT_SEARCH = 1, INPUT_LINK };
+enum { INPUT_SEARCH = 1, INPUT_LINK, INPUT_FIND, INPUT_FIND_HERE }; /* the server, a link, the Kindle, this article */
 
 typedef struct {
 	rk_config cfg;
@@ -70,7 +71,10 @@ typedef struct {
 	char      sync_note[120]; /* quiet note from the last sync, e.g. articles it couldn't download */
 
 	/* library */
-	int       lib_filter;  /* 0 all, 1 in progress, 2 pinned, 3 favourites, 4 label */
+	int       lib_filter;  /* 0 all, 1 in progress, 2 pinned, 3 favourites, 4 label, 5 found */
+	char      lib_search[200];
+	struct { char id[64]; char snippet[200]; }* found; /* what that search found */
+	size_t    nfound;
 	char      lib_label[128];
 	size_t    lib_page;
 	size_t*   vis;
@@ -90,7 +94,7 @@ typedef struct {
 	char      br_msg[200];
 	char      br_search[200]; /* full-text search, "" none */
 	char      input[600];     /* OV_INPUT text */
-	int       input_for;      /* INPUT_SEARCH or INPUT_LINK */
+	int       input_for;      /* INPUT_* */
 
 	/* collections (sync settings) */
 	jval*     colls;
@@ -124,7 +128,8 @@ typedef struct {
 	long      sel_hl;      /* existing highlight being edited, -1 = new */
 	char      sel_color[16];
 	char      note[4096];
-	int       contents_tab;
+	int       contents_tab;   /* 0 headings, 1 highlights, 2 find */
+	char      find[200];      /* what to find in this article */
 	size_t    contents_page;
 	bool      came_from_end;
 } app_t;
@@ -138,7 +143,7 @@ enum {
 	A_LIB_BROWSE = 100, A_LIB_SYNC, A_LIB_SETTINGS, A_LIB_EXIT, A_LIB_FILTER, A_LIB_LABELS, A_LIB_SORT, A_LIB_OPEN,
 	A_LIB_HOLD_HINT, A_LIB_PREV, A_LIB_NEXT, A_SORT_PICK, A_OV_CLOSE, A_ERR_RETRY, A_ERR_DETAILS, A_ERR_DISMISS,
 	A_ITEM_OPEN, A_ITEM_FAV, A_ITEM_READ, A_ITEM_PIN, A_ITEM_LABELS, A_ITEM_REFRESH, A_ITEM_ARCHIVE, A_ITEM_REMOVE,
-	A_LABEL_PICK, A_LABEL_PREV, A_LABEL_NEXT, A_LABEL_ANY, A_LIB_CLEAR_LABEL,
+	A_LABEL_PICK, A_LABEL_PREV, A_LABEL_NEXT, A_LABEL_ANY, A_LIB_CLEAR_LABEL, A_LIB_FIND,
 	/* labels screen */
 	A_LABELS_BACK = 200, A_LABELS_FAVS, A_LABELS_PICK,
 	/* browse */
@@ -155,7 +160,7 @@ enum {
 	A_RD_LIBRARY = 700, A_RD_CONTENTS, A_RD_TEXT, A_RD_LIGHT, A_RD_FINISH, A_RD_ARCHIVE, A_RD_SLIDER, A_RD_START,
 	A_TX_ROW, A_TX_DONE, A_FONT_PICK, A_FONT_BACK, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
 	A_SEL_COLOR, A_SEL_SAVE, A_SEL_NOTE, A_SEL_CANCEL, A_SEL_REMOVE,
-	A_CT_BACK, A_CT_TAB, A_CT_GO, A_CT_GOTO, A_CT_PREV, A_CT_NEXT,
+	A_CT_BACK, A_CT_TAB, A_CT_GO, A_CT_GOTO, A_CT_PREV, A_CT_NEXT, A_CT_FIND,
 	A_END_ARCHIVE, A_END_READ, A_END_LEAVE, A_END_FAV, A_END_BACK, A_END_NEXT,
 	A_LOG_BACK,
 };
@@ -191,6 +196,9 @@ void browse_action(const hit* h);
 void label_pick_draw(void);
 void label_pick_action(const hit* h);
 void log_draw(void);
+void ask_open(int what, const char* text); /* the keyboard at the bottom, with a line to type in */
+void ask_draw(void);
+int  ask_action(const hit* h);             /* 1: go (A.input), -1: cancelled, 0: still typing */
 int  lib_build_visible(void);
 rk_item* lib_next_unread(const char* id); /* what follows this article in the library, NULL if nothing's left */
 

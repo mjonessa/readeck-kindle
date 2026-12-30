@@ -59,6 +59,35 @@ static bool on_kindle(const rk_item* it)
 	return it->downloaded && (!it->want_archive || it->archive_sent) && !it->excluded;
 }
 
+/* The snippet a search found in this article, NULL if it isn't one of the results */
+static const char* found_text(const rk_item* it)
+{
+	for (size_t i = 0; i < A.nfound; i++)
+		if (!strcmp(A.found[i].id, it->id)) return A.found[i].snippet;
+	return NULL;
+}
+
+/* Reads every article on the Kindle: a few seconds for a few hundred */
+static void lib_find(const char* text)
+{
+	search_query q;
+	free(A.found);
+	A.found    = NULL;
+	A.nfound   = 0;
+	A.lib_page = 0;
+	snprintf(A.lib_search, sizeof(A.lib_search), "%s", text);
+	if (!search_parse(text, &q)) { A.lib_filter = 0; return; }
+	app_status("Searching\xE2\x80\xA6");
+	A.found = calloc(A.st.count ? A.st.count : 1, sizeof(*A.found));
+	if (!A.found) abort();
+	for (size_t i = 0; i < A.st.count; i++) {
+		const rk_item* it = &A.st.items[i];
+		if (!on_kindle(it) || !search_item(&A.st, it, &q, A.found[A.nfound].snippet, sizeof(A.found->snippet))) continue;
+		snprintf(A.found[A.nfound++].id, sizeof(A.found->id), "%s", it->id);
+	}
+	A.lib_filter = 5;
+}
+
 int lib_build_visible(void)
 {
 	free(A.vis);
@@ -71,6 +100,7 @@ int lib_build_visible(void)
 		if (A.lib_filter == 2 && !it->pinned) continue;
 		if (A.lib_filter == 3 && !item_is_favourite(it)) continue;
 		if (A.lib_filter == 4 && !item_has_label(it, A.lib_label)) continue;
+		if (A.lib_filter == 5 && !found_text(it)) continue;
 		A.vis[A.nvis++] = i;
 	}
 	if (!shuffle_key) shuffle_key = (long) time(NULL);
@@ -226,10 +256,10 @@ static bool busy_syncing(void)
 
 void lib_draw(void)
 {
-	static const char* const R[]  = { "Browse", "Sync", "Settings", "Exit" };
-	static const int         RA[] = { A_LIB_BROWSE, A_LIB_SYNC, A_LIB_SETTINGS, A_LIB_EXIT };
-	int                      RW[] = { S(104), S(88), S(108), S(72) };
-	int                      y    = ui_header("Readeck", NULL, 0, R, 4, RA, RW);
+	static const char* const R[]  = { "Search", "Browse", "Sync", "Settings", "Exit" };
+	static const int         RA[] = { A_LIB_FIND, A_LIB_BROWSE, A_LIB_SYNC, A_LIB_SETTINGS, A_LIB_EXIT };
+	int                      RW[] = { S(96), S(104), S(88), S(108), S(72) };
+	int                      y    = ui_header("Readeck", NULL, 0, R, 5, RA, RW);
 
 	/* status line */
 	char rule[160], info[300], clk[16], bat[16], right[48];
@@ -270,13 +300,15 @@ void lib_draw(void)
 	char lab[160];
 	if (A.lib_filter == 3) snprintf(lab, sizeof(lab), "\xE2\x98\x85 \xC3\x97");
 	else if (A.lib_filter == 4) snprintf(lab, sizeof(lab), "%s \xC3\x97", A.lib_label);
+	else if (A.lib_filter == 5) snprintf(lab, sizeof(lab), "\xE2\x80\x9C%.60s\xE2\x80\x9D %zu \xC3\x97", A.lib_search, A.nvis);
 	else snprintf(lab, sizeof(lab), "Labels");
-	int lw = gfx_text_width(lab, 0, S(15)) + S(24);
-	ui_button(cx, y, lw, ch, lab, A.lib_filter >= 3 ? BTN_SELECTED : BTN_OUTLINE, S(15),
-	          A.lib_filter >= 3 ? A_LIB_CLEAR_LABEL : A_LIB_LABELS, 0);
 	char sortl[48];
 	snprintf(sortl, sizeof(sortl), "\xE2\x87\x85 %s", SORT_SHORT[A.cfg.sort]);
 	int sw = gfx_text_width(sortl, 0, S(15)) + S(24);
+	int lw = gfx_text_width(lab, 0, S(15)) + S(24), room = G.W - S(28) - sw - S(8) - cx;
+	if (lw > room) lw = room;
+	ui_button(cx, y, lw, ch, lab, A.lib_filter >= 3 ? BTN_SELECTED : BTN_OUTLINE, S(15),
+	          A.lib_filter >= 3 ? A_LIB_CLEAR_LABEL : A_LIB_LABELS, 0);
 	ui_button(G.W - S(28) - sw, y, sw, ch, sortl, BTN_THIN, S(15), A_LIB_SORT, 0);
 	y += ch + S(8);
 
@@ -290,6 +322,7 @@ void lib_draw(void)
 
 	if (!A.nvis) {
 		const char* msg = !A.cfg.token[0] ? "Not connected yet.\nOpen Settings \xE2\x86\x92 Device \xE2\x86\x92 Server to sign in."
+		                  : A.lib_filter == 5 ? "No article on the Kindle has all of those words.\nBrowse can search the server."
 		                  : A.lib_filter ? "Nothing here with this filter."
 		                                 : "Nothing on the Kindle yet.\nTap Sync, or Browse to pick articles.";
 		gfx_text_box(S(40), G.H / 3, G.W - S(80), G.H / 3, msg, 0, S(18), true, false);
@@ -311,8 +344,11 @@ void lib_draw(void)
 		         d[0] ? " \xC2\xB7 added " : "", d, prog, it->pinned ? " \xC2\xB7 pinned" : "",
 		         item_is_favourite(it) ? " \xC2\xB7 \xE2\x98\x85" : "");
 		int my = ry + S(12) + th + S(8);
-		gfx_text(S(28), my, G.W - S(250), meta, TX_ITALIC, S(14), AL_LEFT);
-		if (it->downloaded && it->downloaded_words && it->word_count && abs(it->word_count - it->downloaded_words) > 20) {
+		const char* where = A.lib_filter == 5 ? found_text(it) : NULL;
+		if (where && *where) snprintf(meta, sizeof(meta), "%s%s%s", it->site, it->site[0] ? " \xC2\xB7 " : "", where);
+		else where = NULL;
+		gfx_text(S(28), my, where ? G.W - S(56) : G.W - S(250), meta, TX_ITALIC, S(14), AL_LEFT);
+		if (!where && it->downloaded && it->downloaded_words && it->word_count && abs(it->word_count - it->downloaded_words) > 20) {
 			const char* b = "updated in Readeck";
 			int         bw = gfx_text_width(b, 0, S(12)) + S(14);
 			gfx_frame(G.W - S(28) - bw, my - S(2), bw, S(22), 1, 0x00);
@@ -338,6 +374,7 @@ void lib_draw(void)
 
 	if (A.ov == OV_SORT) draw_sort_menu();
 	else if (A.ov == OV_ITEM) draw_item_sheet();
+	else if (A.ov == OV_INPUT) ask_draw();
 }
 
 void lib_hold(int x, int y)
@@ -429,8 +466,15 @@ void lib_action(const hit* h, const in_event* ev)
 		return;
 	}
 	if (!h) return;
+	if (A.ov == OV_INPUT) {
+		int go = ask_action(h);
+		if (go > 0) { lib_find(A.input); lib_build_visible(); }
+		if (go) app_redraw(go > 0);
+		return;
+	}
 	size_t pages = A.nvis ? (A.nvis + (size_t) lib_rows - 1) / (size_t) lib_rows : 1;
 	switch (h->action) {
+	case A_LIB_FIND: ask_open(INPUT_FIND, A.lib_filter == 5 ? A.lib_search : ""); break;
 	case A_LIB_BROWSE: browse_open(); break;
 	case A_LIB_SYNC: app_sync(true); break;
 	case A_LIB_SETTINGS: app_set_screen(SCR_SYNC_SETTINGS); break;
@@ -668,25 +712,55 @@ static bool id_on_kindle(const char* id)
 	return it && on_kindle(it);
 }
 
-/* search box / link box over Browse, with the on-screen keyboard */
-static void input_draw(void)
+void ask_open(int what, const char* text)
 {
-	bool link = A.input_for == INPUT_LINK;
-	int  kbh = S(250), ph = S(170), y = G.H - kbh - ph;
+	char t[sizeof(A.input)];
+	snprintf(t, sizeof(t), "%s", text);
+	memcpy(A.input, t, sizeof(t));
+	A.input_for = what;
+	A.kb_shift = A.kb_sym = false;
+	A.ov                  = OV_INPUT;
+	app_redraw(false);
+}
+
+void ask_draw(void)
+{
+	static const char* const TITLE[] = { "", "Search your Readeck", "Save a link to Readeck", "Search the Kindle", "Find in this article" };
+	static const char* const HINT[]  = { "", "Searches titles, text, sites and labels on the server.",
+		                                 "Readeck fetches the page; the Kindle downloads and pins it once it's ready.",
+		                                 "Titles, text, sites, labels and notes of the articles here. No Wi-Fi needed.",
+		                                 "Any of these words." };
+	int kbh = S(250), ph = S(170), y = G.H - kbh - ph, w = A.input_for;
 	gfx_fill(0, y, G.W, ph, 0xFF);
 	gfx_fill(0, y, G.W, S(2), 0x00);
-	gfx_text(S(20), y + S(16), G.W / 2, link ? "Save a link to Readeck" : "Search your Readeck", TX_BOLD, S(16), AL_LEFT);
+	gfx_text(S(20), y + S(16), G.W / 2, TITLE[w], TX_BOLD, S(16), AL_LEFT);
 	ui_button(G.W - S(220), y + S(8), S(100), S(42), "Cancel", BTN_THIN, S(14), A_IN_CANCEL, 0);
-	ui_button(G.W - S(110), y + S(8), S(90), S(42), link ? "Save" : "Search", BTN_PRIMARY, S(14), A_IN_GO, 0);
+	ui_button(G.W - S(110), y + S(8), S(90), S(42), w == INPUT_LINK ? "Save" : w == INPUT_FIND_HERE ? "Find" : "Search", BTN_PRIMARY, S(14),
+	          A_IN_GO, 0);
 	gfx_frame(S(20), y + S(60), G.W - S(40), S(56), S(2), 0x00);
 	char t[640];
 	snprintf(t, sizeof(t), "%s|", A.input);
 	gfx_text(S(32), y + S(60) + (S(56) - S(17)) / 2, G.W - S(64), ui_tail(t, G.W - S(64), 0, S(17)), 0, S(17), AL_LEFT);
-	gfx_text(S(20), y + S(126), G.W - S(40),
-	         link ? "Readeck fetches the page; the Kindle downloads and pins it once it's ready."
-	              : "Searches titles, text, sites and labels on the server.",
-	         TX_ITALIC, S(13), AL_LEFT);
+	gfx_text(S(20), y + S(126), G.W - S(40), HINT[w], TX_ITALIC, S(13), AL_LEFT);
 	keyboard_draw(G.H - kbh, kbh);
+}
+
+int ask_action(const hit* h)
+{
+	bool go = h->action == A_IN_GO || (h->action == A_SV_KEY && keyboard_is_enter(h->arg));
+	if (h->action == A_SV_KEY && !go) {
+		keyboard_type(A.input, sizeof(A.input), h->arg);
+		ui_reset_hits();
+		gfx_clear();
+		if (A.screen == SCR_LIBRARY) lib_draw();
+		else if (A.screen == SCR_CONTENTS) contents_draw();
+		else browse_draw();
+		gfx_refresh(RF_FAST);
+		return 0;
+	}
+	if (!go && h->action != A_IN_CANCEL) return 0; /* what's underneath is covered */
+	A.ov = OV_NONE;
+	return go ? 1 : -1;
 }
 
 static bool looks_like_url(const char* u)
@@ -826,7 +900,7 @@ void browse_draw(void)
 	ui_hit(0, fy, G.W / 3, S(60), A_BR_PREV, 0);
 	ui_hit(G.W * 2 / 3, fy, G.W / 3, S(60), A_BR_NEXT, 0);
 	if (said && !more) gfx_text(S(24), fy - S(24), G.W - S(48), A.status, TX_ITALIC, S(13), AL_LEFT);
-	if (A.ov == OV_INPUT) input_draw();
+	if (A.ov == OV_INPUT) ask_draw();
 }
 
 /* Get an article, or take it off again. false: it didn't come, and err says why */
@@ -859,18 +933,9 @@ void browse_action(const hit* h)
 {
 	int per = br_rows();
 	if (A.ov == OV_INPUT) {
-		bool go = h->action == A_IN_GO || (h->action == A_SV_KEY && keyboard_is_enter(h->arg));
-		if (h->action == A_SV_KEY && !go) {
-			keyboard_type(A.input, sizeof(A.input), h->arg);
-			ui_reset_hits();
-			gfx_clear();
-			browse_draw();
-			gfx_refresh(RF_FAST);
-			return;
-		}
-		if (!go && h->action != A_IN_CANCEL) return; /* the list underneath is covered */
-		A.ov = OV_NONE;
-		if (!go) { app_redraw(false); return; }
+		int go = ask_action(h);
+		if (go < 0) app_redraw(false);
+		if (go <= 0) return;
 		if (A.input_for == INPUT_SEARCH) {
 			snprintf(A.br_search, sizeof(A.br_search), "%s", A.input);
 			A.br_offset = 0;
@@ -883,21 +948,9 @@ void browse_action(const hit* h)
 		return;
 	}
 	switch (h->action) {
-	case A_BR_SEARCH:
-		A.input_for = INPUT_SEARCH;
-		snprintf(A.input, sizeof(A.input), "%s", A.br_search);
-		A.kb_shift = A.kb_sym = false;
-		A.ov       = OV_INPUT;
-		app_redraw(false);
-		return;
+	case A_BR_SEARCH: ask_open(INPUT_SEARCH, A.br_search); return;
 	case A_BR_CLEAR_SEARCH: A.br_search[0] = '\0'; A.br_offset = 0; browse_open(); return;
-	case A_BR_SAVE_LINK:
-		A.input_for = INPUT_LINK;
-		snprintf(A.input, sizeof(A.input), "https://");
-		A.kb_shift = A.kb_sym = false;
-		A.ov       = OV_INPUT;
-		app_redraw(false);
-		return;
+	case A_BR_SAVE_LINK: ask_open(INPUT_LINK, "https://"); return;
 	case A_BR_BACK:
 		json_free(A.br_items);
 		A.br_items  = NULL;

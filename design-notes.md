@@ -59,6 +59,10 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 - **No WebP**: Readeck converts WebP to JPEG or PNG when it saves a page (`internal/bookmarks/archive.go`), so an article never has any.
 - Text is drawn a run per line, or word by word when justified.
 
+## Search on the Kindle
+- `search.c` has no index: it parses every downloaded article (`html_to_doc`) and looks for the words in folded text (lower case, no accents, raised and lowered digits as digits). An article has to have every word, anywhere in its text, title, site, address, labels or notes. `fold` keeps where each byte came from, for the snippet and to find the page.
+- Not measured on a Kindle yet. The time grows with the number of articles.
+
 ## Highlights
 - Stored with Readeck selectors. The HTML parser keeps the element path (`section/p[7]`) and the DOM text offset (UTF-16 units) for each byte, so a selection maps to `start_selector`/`start_offset`.
 - Matching treats `p` and `p[1]` as equal.

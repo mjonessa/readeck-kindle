@@ -98,6 +98,10 @@ static int hl_cb(void* u, uint32_t b, uint32_t o)
 	return i < 0 ? -1 : HR[i].kind;
 }
 
+#define FIND_MAX 200
+static search_hit FH[FIND_MAX]; /* where the article has A.find; nFH < 0: not looked for yet */
+static int        nFH = -1;
+
 /* ------------------------------------------------------------ layout */
 
 static int margin_px(void)
@@ -183,6 +187,8 @@ void reader_open(rk_item* it)
 	A.page       = 0;
 	A.selecting  = false;
 	A.ov         = OV_NONE;
+	snprintf(A.find, sizeof(A.find), "%s", A.lib_filter == 5 ? A.lib_search : ""); /* came here from a search */
+	nFH = -1;
 	A.prev_screen = SCR_LIBRARY;
 	A.screen     = SCR_READER;
 	ts_params dummy;
@@ -675,7 +681,7 @@ void reader_action(const hit* h, const in_event* ev)
 		if (!h) { A.ov = OV_NONE; app_redraw(false); return; }
 		switch (h->action) {
 		case A_RD_LIBRARY: reader_close(); return;
-		case A_RD_CONTENTS: A.contents_tab = 0; A.contents_page = 0; A.ov = OV_NONE; A.screen = SCR_CONTENTS; app_redraw(true); return;
+		case A_RD_CONTENTS: A.contents_tab = A.find[0] ? 2 : 0; A.contents_page = 0; A.ov = OV_NONE; A.screen = SCR_CONTENTS; app_redraw(true); return;
 		case A_RD_TEXT: A.ov = OV_TEXT; app_redraw(false); return;
 		case A_RD_LIGHT: A.ov = OV_LIGHT; app_redraw(false); return;
 		case A_RD_FINISH: reader_save(); A.ov = OV_NONE; A.screen = SCR_END; app_redraw(true); return;
@@ -820,17 +826,29 @@ void contents_draw(void)
 	for (size_t i = 0; i < A.hl.n; i++) nh += !A.hl.v[i].deleted;
 	int lost = nh - (int) nHR; /* the article's text has changed, and these no longer have a place in it */
 	snprintf(hlt, sizeof(hlt), "Highlights %zu", nHR);
-	const char* tabs[2] = { "Contents", hlt };
-	ui_segmented(S(150), S(8), G.W - S(160), S(48), tabs, 2, A.contents_tab, S(15), A_CT_TAB);
+	char fnd[32] = "Find";
+	if (A.find[0] && nFH < 0) {
+		search_query q;
+		nFH = search_parse(A.find, &q) ? (int) search_doc(&A.d, &q, FH, FIND_MAX) : 0;
+	}
+	if (A.find[0]) snprintf(fnd, sizeof(fnd), "Found %d%s", nFH, nFH == FIND_MAX ? "+" : "");
+	const char* tabs[3] = { "Contents", hlt, fnd };
+	ui_segmented(S(150), S(8), G.W - S(160), S(48), tabs, 3, A.contents_tab, S(15), A_CT_TAB);
 	rk_item* it = cur();
 	char     sub[400];
 	snprintf(sub, sizeof(sub), "%s \xC2\xB7 %zu pages", it ? it->title : "", A.L.npages);
 	gfx_text(S(24), y + S(14), G.W - S(48), sub, TX_ITALIC, S(15), AL_LEFT);
 	y += S(44);
+	if (A.contents_tab == 2) {
+		char l[260];
+		snprintf(l, sizeof(l), A.find[0] ? "Find: %s" : "Find in this article\xE2\x80\xA6", A.find);
+		ui_button(S(24), y, G.W - S(48), S(46), l, BTN_THIN, S(15), A_CT_FIND, 0);
+		y += S(54);
+	}
 	int rh = A.contents_tab ? S(96) : S(56), rows = (G.H - y - S(110)) / rh;
 	if (rows < 1) rows = 1;
 	int    n = 0;
-	size_t entries = A.contents_tab ? nHR : 0;
+	size_t entries = A.contents_tab == 1 ? nHR : A.contents_tab == 2 && A.find[0] ? (size_t) nFH : 0;
 	for (size_t i = 0; !A.contents_tab && i < A.d.n; i++)
 		entries += A.d.v[i].type == B_H1 || A.d.v[i].type == B_H2 || A.d.v[i].type == B_H3;
 	size_t pages = entries ? (entries + (size_t) rows - 1) / (size_t) rows : 1;
@@ -857,6 +875,18 @@ void contents_draw(void)
 			n++;
 		}
 		if (!n && !A.contents_page) gfx_text(S(24), y + S(20), G.W - S(48), "This article has no headings.", TX_ITALIC, S(15), AL_LEFT);
+	} else if (A.contents_tab == 2) {
+		for (size_t i = skip; i < entries && n < rows; i++, n++) {
+			int    ry = y + n * rh;
+			size_t pg = ts_page_for_pos(&A.L, FH[i].block, FH[i].off);
+			char   m[32];
+			gfx_text_box(S(24), ry + S(8), G.W - S(48), ui_line_h(S(16)) * 2, FH[i].snippet, 0, S(16), false, false);
+			snprintf(m, sizeof(m), "Page %zu", pg + 1);
+			gfx_text(S(24), ry + rh - S(26), G.W - S(48), m, TX_ITALIC, S(13), AL_LEFT);
+			ui_hline(S(24), ry + rh - 1, G.W - S(48), 1, 0xDD);
+			ui_hit(0, ry, G.W, rh, A_CT_GOTO, (int) pg);
+		}
+		if (A.find[0] && !entries) gfx_text(S(24), y + S(20), G.W - S(48), "Not in the text of this article.", TX_ITALIC, S(15), AL_LEFT);
 	} else {
 		for (size_t i = 0; i < nHR; i++) {
 			if (skip) { skip--; continue; }
@@ -884,7 +914,7 @@ void contents_draw(void)
 	int fy = G.H - S(96);
 	ui_hline(0, fy, G.W, S(2), 0x00);
 	gfx_text(S(24), fy + S(10), G.W / 4, "Go to", 0, S(14), AL_LEFT);
-	if (A.contents_tab && lost > 0) {
+	if (A.contents_tab == 1 && lost > 0) {
 		char l[80];
 		snprintf(l, sizeof(l), "%d more no longer fit%s this text", lost, lost == 1 ? "s" : "");
 		gfx_text(S(24), fy - S(24), G.W - S(48), l, TX_ITALIC, S(13), AL_LEFT);
@@ -902,13 +932,29 @@ void contents_draw(void)
 	const char* go[5] = { "Start", "25%", "50%", "75%", "End" };
 	int         bw    = (G.W - S(48) - S(24)) / 5;
 	for (int i = 0; i < 5; i++) ui_button(S(24) + i * (bw + S(6)), fy + S(36), bw, S(48), go[i], BTN_THIN, S(15), A_CT_GO, i);
+	if (A.ov == OV_INPUT) ask_draw();
 }
 
 void contents_action(const hit* h)
 {
+	if (A.ov == OV_INPUT) {
+		int go = ask_action(h);
+		if (go > 0) {
+			snprintf(A.find, sizeof(A.find), "%.199s", A.input);
+			nFH             = -1;
+			A.contents_page = 0;
+		}
+		if (go) app_redraw(go > 0);
+		return;
+	}
 	switch (h->action) {
 	case A_CT_BACK: A.screen = SCR_READER; app_redraw(true); return;
-	case A_CT_TAB: A.contents_tab = h->arg; A.contents_page = 0; break;
+	case A_CT_TAB:
+		A.contents_tab  = h->arg;
+		A.contents_page = 0;
+		if (h->arg == 2 && !A.find[0]) { ask_open(INPUT_FIND_HERE, ""); return; }
+		break;
+	case A_CT_FIND: ask_open(INPUT_FIND_HERE, A.find); return;
 	case A_CT_GOTO: A.page = (size_t) h->arg; reader_save(); A.screen = SCR_READER; app_redraw(true); return;
 	case A_CT_GO:
 		if (h->arg == 4) { A.page = A.L.npages ? A.L.npages - 1 : 0; reader_save(); A.screen = SCR_END; app_redraw(true); return; }

@@ -8,6 +8,7 @@
 #include "../src/api.h"
 #include "../src/config.h"
 #include "../src/html.h"
+#include "../src/search.h"
 #include "../src/store.h"
 #include "../src/sync.h"
 
@@ -138,6 +139,11 @@ int main(int argc, char** argv)
 		int  status = api_save_link(&a, argv[3], id, sizeof(id));
 		printf("save status=%d id=%s\n", status, id);
 		if (status < 200 || status >= 300) rc = 1;
+	} else if (!strcmp(cmd, "find") && argc >= 4) { /* on the Kindle */
+		search_query q;
+		char         snip[200];
+		for (size_t i = 0; search_parse(argv[3], &q) && i < st.count; i++)
+			if (st.items[i].downloaded && search_item(&st, &st.items[i], &q, snip, sizeof(snip))) printf("%s\t%s\n", st.items[i].id, snip);
 	} else if (!strcmp(cmd, "search") && argc >= 4) {
 		api_ctx a;
 		api_init(&a, &cfg, tmp);

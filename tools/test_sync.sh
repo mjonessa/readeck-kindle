@@ -680,4 +680,20 @@ p section/p[3]|end
 EOF
 diff "$T/want37" "$T/got37" || fail "tables or formulas"
 
+echo "38. search the articles on the Kindle: text, titles, labels and notes, without the server"
+curl -s -XPOST "localhost:$PORT/_set" -d '{"bm119":{"_html":"<section><p>The Donau&shy;dampf&shy;schiff stops at a CAFÉ.</p><p>They drink H<sub>2</sub>O there, and nothing else at all happens for the rest of this rather long paragraph.</p></section>","labels":["Größe"]},"bm118":{"title":"Naïve Bayes","_html":"<p>Привет, Мир</p>"}}' >/dev/null
+fresh "rule = newest
+rule_count = 5"
+runn | grep -q "downloaded=5" || fail "articles to search"
+"$CLI" "$N" hl bm117 "section/p[1]" 0 5 yellow >/dev/null
+finds() { "$CLI" "$N" find "$1" | cut -f1 | sort | tr '\n' ' '; }
+[ "$(finds donaudampfschiff)" = "bm119 " ] || fail "a word with soft hyphens"
+[ "$(finds 'cafe h2o')" = "bm119 " ] || fail "two words in different paragraphs, folded"
+[ "$(finds grosse)" = "bm119 " ] || fail "a label"
+[ "$(finds 'naive BAYES')" = "bm118 " ] || fail "a title"
+[ "$(finds мир)" = "bm118 " ] || fail "Cyrillic"
+[ "$(finds 'cafe bayes')" = "" ] || fail "every word has to be there"
+[ "$(finds 'lorem ipsum' | wc -w | tr -d ' ')" = 3 ] || fail "the other three have lorem ipsum: $(finds 'lorem ipsum')"
+"$CLI" "$N" find h2o | grep -q "They drink H₂O there" || fail "snippet: $("$CLI" "$N" find h2o)"
+
 echo "all sync tests passed"

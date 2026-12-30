@@ -162,6 +162,24 @@ curl -s "localhost:$PORT/_log" | grep -q "search=art" || fail "Browse search did
 curl -s "localhost:$PORT/_state" | grep -q '"url": "https://a.com"' || fail "the saved link didn't reach the server"
 ls "$T/base/data/articles/"saved*.html >/dev/null 2>&1 || fail "the saved link wasn't downloaded"
 
+echo "6b. search the articles on the Kindle, then find the words in one"
+cat >"$S" <<'EOF'
+tap 470 64
+tap 152 1370
+tap 452 1250
+tap 572 1250
+shot 33b_find_typing
+tap 1134 898
+shot 33c_found
+tap 600 340
+tap 600 80
+tap 315 130
+shot 33d_found_in_article
+tap 600 480
+quit
+EOF
+RK_NO_SYNC=1 run "$S"
+
 echo "7. auto-rotate follows the accelerometer"
 # settings.json (written by the app) wins over config.ini
 cp "$T/base/data/settings.json" "$T/settings.keep"
