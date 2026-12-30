@@ -71,6 +71,8 @@ int main(int argc, char** argv)
 	} else if (!strcmp(cmd, "progress") && it && argc >= 5) {
 		int pct = atoi(argv[4]);
 		store_set_progress(&st, it, pct / 100.0, pct);
+	} else if (!strcmp(cmd, "note") && it && argc >= 5) {
+		store_set_note(&st, it, argv[4]);
 	} else if (!strcmp(cmd, "archive") && it) {
 		store_mark_archive(&st, it);
 	} else if (!strcmp(cmd, "fav") && it && argc >= 5) {

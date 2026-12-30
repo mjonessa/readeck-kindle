@@ -67,6 +67,8 @@ rk_item* store_add(rk_store* s, const char* id)
 	item_set_str(&it->site, "");
 	item_set_str(&it->url, "");
 	item_set_str(&it->authors, "");
+	item_set_str(&it->note, "");
+	item_set_str(&it->note_base, "");
 	return it;
 }
 
@@ -76,6 +78,8 @@ static void item_free(rk_item* it)
 	free(it->site);
 	free(it->url);
 	free(it->authors);
+	free(it->note);
+	free(it->note_base);
 	free(it->add_labels);
 	free(it->del_labels);
 	for (int i = 0; i < it->nlabels; i++) free(it->labels[i]);
@@ -176,7 +180,7 @@ void store_reset(rk_store* s)
 	s->sync_since[0] = s->rule_key[0] = s->owner_server[0] = s->owner_account[0] = '\0';
 	s->full_sync_at = s->last_sync_at = s->shuffle_seed = 0;
 	s->shuffle_day = s->incremental = 0;
-	s->server_oauth = false;
+	s->server_oauth = s->server_notes = false;
 }
 
 int store_unsent(const rk_store* s)
@@ -232,7 +236,7 @@ void item_set_labels(rk_item* it, const char* const* labels, int n)
 
 bool item_pending(const rk_item* it)
 {
-	return it->dirty || it->want_archive || it->want_mark || (it->add_labels && *it->add_labels) ||
+	return it->dirty || it->want_archive || it->want_mark || it->want_note || (it->add_labels && *it->add_labels) ||
 	       (it->del_labels && *it->del_labels);
 }
 
@@ -337,6 +341,7 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 	const char* sv = json_str(root, "server_version", NULL);
 	if (sv) s->server_version = strdup(sv);
 	s->server_oauth = json_bool(root, "server_oauth", false);
+	s->server_notes = json_bool(root, "server_notes", false);
 	s->shuffle_seed = (long) json_num(root, "shuffle_seed", 0);
 	s->shuffle_day  = (int) json_num(root, "shuffle_day", 0);
 	snprintf(s->sync_since, sizeof(s->sync_since), "%s", json_str(root, "sync_since", ""));
@@ -370,6 +375,9 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 		it->archive_sent     = json_bool(j, "archive_sent", false);
 		it->want_mark        = json_bool(j, "want_mark", false);
 		it->mark_value       = json_bool(j, "mark_value", false);
+		it->want_note        = json_bool(j, "want_note", false);
+		item_set_str(&it->note, json_str(j, "note", ""));
+		item_set_str(&it->note_base, json_str(j, "note_base", ""));
 		it->changed_at       = (time_t) json_num(j, "changed_at", 0);
 		it->downloaded       = json_bool(j, "downloaded", false);
 		it->downloaded_words = (int) json_num(j, "downloaded_words", it->word_count);
@@ -402,7 +410,7 @@ int store_save(rk_store* s)
 	sb_init(&b);
 	sb_puts(&b, "{\"version\":2,\"server_version\":");
 	sb_json_str(&b, s->server_version ? s->server_version : "");
-	sb_printf(&b, ",\"server_oauth\":%s,\"shuffle_seed\":%ld,\"shuffle_day\":%d", JB(s->server_oauth), s->shuffle_seed,
+	sb_printf(&b, ",\"server_oauth\":%s,\"server_notes\":%s,\"shuffle_seed\":%ld,\"shuffle_day\":%d", JB(s->server_oauth), JB(s->server_notes), s->shuffle_seed,
 	          s->shuffle_day);
 	sb_puts(&b, ",\"sync_since\":");
 	sb_json_str(&b, s->sync_since);
@@ -441,6 +449,8 @@ int store_save(rk_store* s)
 		sb_printf(&b, ",\"in_collection\":%s,\"archive_sent\":%s,\"dl_failed\":%s,\"images_done\":%s,\"image_tries\":%d,\"hl_stale\":%s",
 		          JB(it->in_collection), JB(it->archive_sent), JB(it->dl_failed), JB(it->images_done), it->image_tries,
 		          JB(it->hl_stale));
+		if (it->note[0]) { sb_puts(&b, ",\"note\":"); sb_json_str(&b, it->note); }
+		if (it->want_note) { sb_puts(&b, ",\"want_note\":true,\"note_base\":"); sb_json_str(&b, it->note_base); }
 		sb_puts(&b, ",\"add_labels\":"); sb_json_str(&b, it->add_labels ? it->add_labels : "");
 		sb_puts(&b, ",\"del_labels\":"); sb_json_str(&b, it->del_labels ? it->del_labels : "");
 		sb_putc(&b, '}');
@@ -490,6 +500,19 @@ void store_mark_archive(rk_store* s, rk_item* it)
 	it->want_archive = true;
 	it->archive_sent = false;
 	it->changed_at   = time(NULL);
+}
+
+void store_set_note(rk_store* s, rk_item* it, const char* note)
+{
+	(void) s;
+	if (!it->want_note) item_set_str(&it->note_base, it->note);
+	while (*note == ' ' || *note == '\n') note++;
+	char*  t = strdup(note);
+	size_t n = strlen(t);
+	while (n && (t[n - 1] == ' ' || t[n - 1] == '\n')) t[--n] = '\0';
+	free(it->note);
+	it->note      = t;
+	it->want_note = strcmp(it->note, it->note_base) != 0;
 }
 
 void store_set_favourite(rk_store* s, rk_item* it, bool fav)

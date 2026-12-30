@@ -279,6 +279,8 @@ typedef struct {
 	char*  add_labels;
 	char*  del_labels;
 	char*  labels;
+	bool   want_note;
+	char*  note;
 } snap_item;
 
 static pid_t      bg_pid = -1;
@@ -306,6 +308,7 @@ static void snap_free(void)
 		free(snap[i].add_labels);
 		free(snap[i].del_labels);
 		free(snap[i].labels);
+		free(snap[i].note);
 	}
 	free(snap);
 	snap  = NULL;
@@ -332,6 +335,8 @@ static void snap_take(void)
 		s->add_labels   = strdup(it->add_labels ? it->add_labels : "");
 		s->del_labels   = strdup(it->del_labels ? it->del_labels : "");
 		s->labels       = labels_joined(it);
+		s->want_note    = it->want_note;
+		s->note         = strdup(it->note);
 	}
 }
 
@@ -354,7 +359,7 @@ static bool changed_since_snap(const rk_item* it)
 	            s->excluded != it->excluded || s->want_archive != it->want_archive || s->want_mark != it->want_mark ||
 	            s->mark_value != it->mark_value || s->downloaded != it->downloaded ||
 	            str_differs(s->add_labels, it->add_labels) || str_differs(s->del_labels, it->del_labels) ||
-	            strcmp(s->labels, l);
+	            strcmp(s->labels, l) || s->want_note != it->want_note || strcmp(s->note, it->note);
 	free(l);
 	return diff;
 }
@@ -378,6 +383,14 @@ static void copy_local(rk_item* d, const rk_item* s, const snap_item* was)
 	if (!was || was->want_mark != s->want_mark || was->mark_value != s->mark_value) {
 		d->want_mark  = s->want_mark;
 		d->mark_value = s->mark_value;
+	}
+	if (!was || was->want_note != s->want_note || strcmp(was->note, s->note)) {
+		/* the sync has sent the note as it was, and that's what Readeck has now; or it found another
+		 * there, which mustn't be lost: push_item puts the two together */
+		bool sent = was && !d->want_note && !strcmp(d->note, was->note);
+		item_set_str(&d->note_base, sent ? was->note : s->note_base);
+		item_set_str(&d->note, s->note);
+		d->want_note = strcmp(d->note, d->note_base) != 0;
 	}
 	char* labels = labels_joined(s);
 	if (!was || str_differs(was->add_labels, s->add_labels) || str_differs(was->del_labels, s->del_labels) ||

@@ -47,6 +47,9 @@ typedef struct {
 	bool   archive_sent; /* archived in Readeck; only an unsent highlight still keeps it here */
 	bool   want_mark;    /* favourite change pending */
 	bool   mark_value;
+	bool   want_note;
+	char*  note;         /* on the whole article: Readeck's, or ours when want_note */
+	char*  note_base;    /* want_note: what Readeck had when we changed it */
 	char*  add_labels;   /* comma-separated, pending */
 	char*  del_labels;
 } rk_item;
@@ -63,6 +66,7 @@ typedef struct {
 	long     last_sync_at;   /* epoch of the last successful sync */
 	int      incremental;    /* -1 unsupported by the server, 0 unknown, 1 works */
 	char     rule_key[300];  /* rule the cached state was built for; a change forces a full pull */
+	bool     server_notes;  /* it keeps a note for an article (Readeck 0.23+) */
 	bool     server_oauth;  /* server advertises OAuth */
 	char     owner_server[512];  /* the server and account this library belongs to, "" = not known yet */
 	char     owner_account[128];
@@ -102,6 +106,7 @@ bool     item_pending(const rk_item* it);
 void store_set_progress(rk_store* s, rk_item* it, double pos, int progress);
 void store_mark_archive(rk_store* s, rk_item* it);
 void store_set_favourite(rk_store* s, rk_item* it, bool fav);
+void store_set_note(rk_store* s, rk_item* it, const char* note);
 void store_change_label(rk_store* s, rk_item* it, const char* label, bool add);
 bool item_is_favourite(const rk_item* it);
 

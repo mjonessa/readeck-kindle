@@ -97,6 +97,7 @@ def seed(n):
             "has_article": True,
             "state": 0,
             "word_count": 400 + (i * 37) % 6000,
+            **({} if NO_SYNC_ROUTE else {"note": ""}),  # 0.23+
             "authors": [["Jane Doe", "José Núñez"], ["Jane Doe"], []][i % 3],
             **({"published": f"2025-{1 + i % 12:02d}-{1 + i % 28:02d}T08:30:00Z"} if i % 2 == 0 else {}),
         }
@@ -252,7 +253,7 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, {"status": 404})
             a.update({k: v for k, v in data.items() if k in ("color", "note")})
             return self._send(200, a)
-        for k in ("read_progress", "is_archived", "is_marked"):
+        for k in ("read_progress", "is_archived", "is_marked") + (() if NO_SYNC_ROUTE else ("note",)):
             if k in data:
                 b[k] = data[k]
         for l in data.get("add_labels", []):

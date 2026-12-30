@@ -45,7 +45,7 @@ typedef enum {
 } overlay_id;
 
 enum { LABEL_FOR_RULE = 1, LABEL_FOR_BROWSE, LABEL_FOR_ITEM, LABEL_FOR_LIBRARY };
-enum { INPUT_SEARCH = 1, INPUT_LINK, INPUT_FIND, INPUT_FIND_HERE }; /* the server, a link, the Kindle, this article */
+enum { INPUT_SEARCH = 1, INPUT_LINK, INPUT_FIND, INPUT_FIND_HERE, INPUT_NOTE }; /* the server, a link, the Kindle, this article, a note on it */
 
 typedef struct {
 	rk_config cfg;
@@ -144,7 +144,7 @@ enum {
 	/* library */
 	A_LIB_BROWSE = 100, A_LIB_SYNC, A_LIB_SETTINGS, A_LIB_EXIT, A_LIB_FILTER, A_LIB_LABELS, A_LIB_SORT, A_LIB_OPEN,
 	A_LIB_HOLD_HINT, A_LIB_PREV, A_LIB_NEXT, A_SORT_PICK, A_OV_CLOSE, A_ERR_RETRY, A_ERR_DETAILS, A_ERR_DISMISS,
-	A_ITEM_OPEN, A_ITEM_FAV, A_ITEM_READ, A_ITEM_PIN, A_ITEM_LABELS, A_ITEM_REFRESH, A_ITEM_ARCHIVE, A_ITEM_REMOVE,
+	A_ITEM_OPEN, A_ITEM_FAV, A_ITEM_READ, A_ITEM_PIN, A_ITEM_LABELS, A_ITEM_REFRESH, A_ITEM_ARCHIVE, A_ITEM_REMOVE, A_ITEM_NOTE,
 	A_LABEL_PICK, A_LABEL_PREV, A_LABEL_NEXT, A_LABEL_ANY, A_LIB_CLEAR_LABEL, A_LIB_FIND,
 	/* labels screen */
 	A_LABELS_BACK = 200, A_LABELS_FAVS, A_LABELS_PICK,
@@ -162,7 +162,7 @@ enum {
 	A_RD_LIBRARY = 700, A_RD_CONTENTS, A_RD_TEXT, A_RD_LIGHT, A_RD_FINISH, A_RD_ARCHIVE, A_RD_SLIDER, A_RD_START,
 	A_TX_ROW, A_TX_DONE, A_FONT_PICK, A_FONT_BACK, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
 	A_SEL_COLOR, A_SEL_SAVE, A_SEL_NOTE, A_SEL_CANCEL, A_SEL_REMOVE, A_LINK_SAVE, A_LINK_OPEN, A_LINK_CANCEL,
-	A_CT_BACK, A_CT_TAB, A_CT_GO, A_CT_GOTO, A_CT_PREV, A_CT_NEXT, A_CT_FIND,
+	A_CT_BACK, A_CT_TAB, A_CT_GO, A_CT_GOTO, A_CT_PREV, A_CT_NEXT, A_CT_FIND, A_CT_NOTE,
 	A_END_ARCHIVE, A_END_READ, A_END_LEAVE, A_END_FAV, A_END_BACK, A_END_NEXT,
 	A_LOG_BACK,
 };
@@ -200,6 +200,7 @@ void label_pick_action(const hit* h);
 void log_draw(void);
 void ask_open(int what, const char* text); /* the keyboard at the bottom, with a line to type in */
 void ask_draw(void);
+void note_open(const rk_item* it);         /* edit its note: A.note */
 int  ask_action(const hit* h);             /* 1: go (A.input), -1: cancelled, 0: still typing */
 int  lib_build_visible(void);
 rk_item* lib_next_unread(const char* id); /* what follows this article in the library, NULL if nothing's left */

@@ -211,7 +211,8 @@ static void draw_item_sheet(void)
 {
 	rk_item* it = store_find(&A.st, A.item_id);
 	if (!it) { A.ov = OV_NONE; return; }
-	int h = S(352), y = G.H - h;
+	bool notes = A.st.server_notes;
+	int  h = S(352) + (notes ? S(58) : 0), y = G.H - h;
 	ui_hit(0, 0, G.W, y, A_OV_CLOSE, 0);
 	gfx_fill(0, y, G.W, h, 0xFF);
 	gfx_fill(0, y, G.W, S(2), 0x00);
@@ -227,6 +228,14 @@ static void draw_item_sheet(void)
 		int bx = gx + (i % 2) * (gw + gap), by = gy + (i / 2) * (bh + gap);
 		btn_style st = i == 0 ? BTN_PRIMARY : ((i == 1 && fav) || (i == 3 && it->pinned)) ? BTN_SELECTED : BTN_THIN;
 		ui_button(bx, by, gw, bh, labels[i], st, S(15), acts[i], 0);
+	}
+	if (notes) {
+		char* l = malloc(strlen(it->note) + 16);
+		if (!l) abort();
+		sprintf(l, it->note[0] ? "Note: %s" : "Add a note\xE2\x80\xA6", it->note);
+		ui_button(gx, gy + 4 * (bh + gap), 2 * gw + gap, bh, l, BTN_THIN, S(15), A_ITEM_NOTE, 0);
+		free(l);
+		gy += bh + gap;
 	}
 	gfx_text(S(20), gy + 4 * (bh + gap) + S(8), G.W - S(40), A.status[0] ? A.status : "Changes go to Readeck at the next sync.",
 	         TX_ITALIC, S(13), AL_LEFT);
@@ -340,9 +349,9 @@ void lib_draw(void)
 		date_short(it->created, d, sizeof(d));
 		if (it->progress >= 100) snprintf(prog, sizeof(prog), " \xC2\xB7 read");
 		else if (it->progress > 0) snprintf(prog, sizeof(prog), " \xC2\xB7 %d%%", it->progress);
-		snprintf(meta, sizeof(meta), "%s%s%d min%s%s%s%s%s", it->site, it->site[0] ? " \xC2\xB7 " : "", minutes(it),
+		snprintf(meta, sizeof(meta), "%s%s%d min%s%s%s%s%s%s", it->site, it->site[0] ? " \xC2\xB7 " : "", minutes(it),
 		         d[0] ? " \xC2\xB7 added " : "", d, prog, it->pinned ? " \xC2\xB7 pinned" : "",
-		         item_is_favourite(it) ? " \xC2\xB7 \xE2\x98\x85" : "");
+		         it->note[0] ? " \xC2\xB7 note" : "", item_is_favourite(it) ? " \xC2\xB7 \xE2\x98\x85" : "");
 		int my = ry + S(12) + th + S(8);
 		const char* where = A.lib_filter == 5 ? found_text(it) : NULL;
 		if (where && *where) snprintf(meta, sizeof(meta), "%s%s%s", it->site, it->site[0] ? " \xC2\xB7 " : "", where);
@@ -394,6 +403,7 @@ static void item_action(int act)
 	if (!it) { A.ov = OV_NONE; app_redraw(false); return; }
 	switch (act) {
 	case A_ITEM_OPEN: A.ov = OV_NONE; reader_open(it); return;
+	case A_ITEM_NOTE: note_open(it); return;
 	case A_ITEM_FAV:
 		store_set_favourite(&A.st, it, !item_is_favourite(it));
 		snprintf(A.status, sizeof(A.status), "%s. It goes to Readeck at the next sync.", item_is_favourite(it) ? "Added to favourites" : "Removed from favourites");
@@ -468,7 +478,11 @@ void lib_action(const hit* h, const in_event* ev)
 	if (!h) return;
 	if (A.ov == OV_INPUT) {
 		int go = ask_action(h);
-		if (go > 0) { lib_find(A.input); lib_build_visible(); }
+		if (go > 0 && A.input_for == INPUT_NOTE) {
+			rk_item* it = store_find(&A.st, A.item_id);
+			if (it) { store_set_note(&A.st, it, A.note); store_save(&A.st); }
+		} else if (go > 0) lib_find(A.input);
+		if (go > 0) lib_build_visible();
 		if (go) app_redraw(go > 0);
 		return;
 	}
@@ -714,34 +728,51 @@ static bool id_on_kindle(const char* id)
 
 void ask_open(int what, const char* text)
 {
-	char t[sizeof(A.input)];
-	snprintf(t, sizeof(t), "%s", text);
-	memcpy(A.input, t, sizeof(t));
+	if (what == INPUT_NOTE) snprintf(A.note, sizeof(A.note), "%s", text);
+	else snprintf(A.input, sizeof(A.input), "%s", text);
 	A.input_for = what;
 	A.kb_shift = A.kb_sym = false;
 	A.ov                  = OV_INPUT;
 	app_redraw(false);
 }
 
+void note_open(const rk_item* it)
+{
+	if (strlen(it->note) >= sizeof(A.note)) { /* saving would cut it short */
+		app_status("This note is too long to edit here. Change it in Readeck.");
+		return;
+	}
+	ask_open(INPUT_NOTE, it->note);
+}
+
 void ask_draw(void)
 {
-	static const char* const TITLE[] = { "", "Search your Readeck", "Save a link to Readeck", "Search the Kindle", "Find in this article" };
+	static const char* const TITLE[] = { "", "Search your Readeck", "Save a link to Readeck", "Search the Kindle", "Find in this article",
+		                                 "Note on this article" };
 	static const char* const HINT[]  = { "", "Searches titles, text, sites and labels on the server.",
 		                                 "Readeck fetches the page; the Kindle downloads and pins it once it's ready.",
 		                                 "Titles, text, sites, labels and notes of the articles here. No Wi-Fi needed.",
-		                                 "Any of these words." };
-	int kbh = S(250), ph = S(170), y = G.H - kbh - ph, w = A.input_for;
+		                                 "Any of these words.", "It goes to Readeck with the next sync." };
+	int extra = A.input_for == INPUT_NOTE ? S(28) : 0; /* room for two lines more */
+	int kbh = S(250), ph = S(170) + extra, y = G.H - kbh - ph, w = A.input_for;
 	gfx_fill(0, y, G.W, ph, 0xFF);
 	gfx_fill(0, y, G.W, S(2), 0x00);
 	gfx_text(S(20), y + S(16), G.W / 2, TITLE[w], TX_BOLD, S(16), AL_LEFT);
 	ui_button(G.W - S(220), y + S(8), S(100), S(42), "Cancel", BTN_THIN, S(14), A_IN_CANCEL, 0);
-	ui_button(G.W - S(110), y + S(8), S(90), S(42), w == INPUT_LINK ? "Save" : w == INPUT_FIND_HERE ? "Find" : "Search", BTN_PRIMARY, S(14),
+	ui_button(G.W - S(110), y + S(8), S(90), S(42), w == INPUT_LINK || w == INPUT_NOTE ? "Save" : w == INPUT_FIND_HERE ? "Find" : "Search", BTN_PRIMARY, S(14),
 	          A_IN_GO, 0);
-	gfx_frame(S(20), y + S(60), G.W - S(40), S(56), S(2), 0x00);
+	gfx_frame(S(20), y + S(60), G.W - S(40), S(56) + extra, S(2), 0x00);
 	char t[640];
-	snprintf(t, sizeof(t), "%s|", A.input);
-	gfx_text(S(32), y + S(60) + (S(56) - S(17)) / 2, G.W - S(64), ui_tail(t, G.W - S(64), 0, S(17)), 0, S(17), AL_LEFT);
-	gfx_text(S(20), y + S(126), G.W - S(40), HINT[w], TX_ITALIC, S(13), AL_LEFT);
+	if (w == INPUT_NOTE) { /* the end of it, where the typing happens */
+		size_t from = strlen(A.note) > 180 ? strlen(A.note) - 180 : 0;
+		while ((A.note[from] & 0xC0) == 0x80) from++;
+		snprintf(t, sizeof(t), "%s%s|", from ? "\xE2\x80\xA6" : "", A.note + from);
+		gfx_text_box(S(32), y + S(68), G.W - S(64), S(72), t, 0, S(16), false, false);
+	} else {
+		snprintf(t, sizeof(t), "%s|", A.input);
+		gfx_text(S(32), y + S(60) + (S(56) - S(17)) / 2, G.W - S(64), ui_tail(t, G.W - S(64), 0, S(17)), 0, S(17), AL_LEFT);
+	}
+	gfx_text(S(20), y + S(126) + extra, G.W - S(40), HINT[w], TX_ITALIC, S(13), AL_LEFT);
 	keyboard_draw(G.H - kbh, kbh);
 }
 
@@ -749,7 +780,8 @@ int ask_action(const hit* h)
 {
 	bool go = h->action == A_IN_GO || (h->action == A_SV_KEY && keyboard_is_enter(h->arg));
 	if (h->action == A_SV_KEY && !go) {
-		keyboard_type(A.input, sizeof(A.input), h->arg);
+		if (A.input_for == INPUT_NOTE) keyboard_type(A.note, sizeof(A.note), h->arg);
+		else keyboard_type(A.input, sizeof(A.input), h->arg);
 		ui_reset_hits();
 		gfx_clear();
 		if (A.screen == SCR_LIBRARY) lib_draw();

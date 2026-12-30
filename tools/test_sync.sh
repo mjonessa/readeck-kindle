@@ -740,4 +740,29 @@ P
 runn >/dev/null
 [ "$(item bm118 authors published)" = "('Jane Doe', '2025-11-07')" ] || fail "an older library didn't get them"
 
+echo "41. a note on the whole article, also when it was changed in Readeck meanwhile"
+fresh "rule = newest
+rule_count = 5"
+post _set '{"bm118":{"note":"from the web"}}'
+runn >/dev/null
+note_of() { curl -s "localhost:$PORT/_state" | python3 -c "import json,sys; print(repr(json.load(sys.stdin)['bookmarks'][sys.argv[1]]['note']))" "$1"; }
+[ "$(item bm118 note)" = "('from the web',)" ] || fail "note from Readeck: $(item bm118 note)"
+"$CLI" "$N" note bm119 '  my "first" note 
+' >/dev/null
+"$CLI" "$N" note bm118 "changed here" >/dev/null
+"$CLI" "$N" note bm117 "one" >/dev/null
+runn | grep -q "pushed=3 .*pending=0" || fail "sending notes"
+[ "$(note_of bm119)" = "'my \"first\" note'" ] || fail "new note: $(note_of bm119)"
+[ "$(note_of bm118)" = "'changed here'" ] || fail "changed note: $(note_of bm118)"
+"$CLI" "$N" note bm117 "one, and two" >/dev/null
+"$CLI" "$N" note bm118 "" >/dev/null
+"$CLI" "$N" note bm119 "mine" >/dev/null
+post _set '{"bm117":{"note":"theirs"}}'
+runn | grep -q "pushed=3 .*pending=0" || fail "sending changed notes"
+[ "$(note_of bm117)" = "'theirs\n\none, and two'" ] || fail "both changed: $(note_of bm117)"
+[ "$(note_of bm118)" = "''" ] || fail "a removed note stayed: $(note_of bm118)"
+[ "$(note_of bm119)" = "'mine'" ] || fail "changed twice: $(note_of bm119)"
+runn | grep -q "pushed=0 " || fail "notes were sent again"
+[ "$("$CLI" "$N" find theirs | cut -f1)" = "bm117" ] || fail "searching notes"
+
 echo "all sync tests passed"

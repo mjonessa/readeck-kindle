@@ -128,6 +128,7 @@ bool search_item(const rk_store* s, const rk_item* it, const search_query* q, ch
 	look_in(&f, it->title, q, seen);
 	look_in(&f, it->site, q, seen);
 	look_in(&f, it->authors, q, seen);
+	look_in(&f, it->note, q, seen);
 	look_in(&f, it->url, q, seen);
 	for (int i = 0; i < it->nlabels; i++) look_in(&f, it->labels[i], q, seen);
 

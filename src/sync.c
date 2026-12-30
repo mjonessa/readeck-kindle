@@ -131,8 +131,31 @@ static void json_list(sbuf* b, const char* key, const char* csv, bool* first)
 	sb_putc(b, ']');
 }
 
+/* Has the note been changed in Readeck as well? Then keep both. Returns the HTTP status, 0 offline. */
+static int merge_note(ctx* c, rk_item* it)
+{
+	jval* now = api_get(&c->api, it->id);
+	if (!now) return c->api.last.status;
+	const char* theirs = json_str(now, "note", "");
+	if (strcmp(theirs, it->note_base) && strcmp(theirs, it->note)) {
+		sbuf b;
+		sb_init(&b);
+		sb_puts(&b, theirs);
+		if (b.len && it->note[0]) sb_puts(&b, "\n\n");
+		sb_puts(&b, it->note);
+		item_set_str(&it->note, b.s);
+		sb_free(&b);
+		slog(c, "%s: its note was changed in Readeck too, both are kept", it->id);
+	}
+	item_set_str(&it->note_base, theirs);
+	json_free(now);
+	return 200;
+}
+
 static int push_item(ctx* c, rk_item* it)
 {
+	int got = it->want_note ? merge_note(c, it) : 200;
+	if (got != 200) return got;
 	sbuf b;
 	sb_init(&b);
 	bool first = true;
@@ -141,6 +164,7 @@ static int push_item(ctx* c, rk_item* it)
 	if (it->dirty) sb_printf(&b, "%s\"read_progress\":%d", SEP, it->progress);
 	if (it->want_archive && !it->archive_sent) sb_printf(&b, "%s\"is_archived\":true", SEP);
 	if (it->want_mark) sb_printf(&b, "%s\"is_marked\":%s", SEP, it->mark_value ? "true" : "false");
+	if (it->want_note) { sb_printf(&b, "%s\"note\":", SEP); sb_json_str(&b, it->note); }
 #undef SEP
 	if (it->add_labels && *it->add_labels) json_list(&b, "add_labels", it->add_labels, &first);
 	if (it->del_labels && *it->del_labels) json_list(&b, "remove_labels", it->del_labels, &first);
@@ -274,7 +298,7 @@ static int push(ctx* c)
 		char id[64];
 		snprintf(id, sizeof(id), "%s", it->id);
 		bool was_sent = it->archive_sent;
-		if (was_sent && !it->dirty && !it->want_mark && !(it->add_labels && *it->add_labels) &&
+		if (was_sent && !it->dirty && !it->want_mark && !it->want_note && !(it->add_labels && *it->add_labels) &&
 		    !(it->del_labels && *it->del_labels)) { /* only its highlights were left */
 			if (store_remove_sent(st, id)) slog(c, "%s archived", id);
 			else i++;
@@ -296,7 +320,7 @@ static int push(ctx* c)
 		if (code >= 200 && code < 300) {
 			if (it->dirty) it->server_progress = it->progress;
 			if (it->want_mark) it->server_marked = it->mark_value;
-			it->dirty = it->want_mark = false;
+			it->dirty = it->want_mark = it->want_note = false;
 			free(it->add_labels); it->add_labels = NULL;
 			free(it->del_labels); it->del_labels = NULL;
 			c->res->pushed += !it->want_archive;
@@ -379,6 +403,11 @@ static rk_item* apply_remote(rk_store* st, const jval* b, int* added)
 		}
 	item_set_str(&it->authors, who.s ? who.s : "");
 	sb_free(&who);
+	jval* note = json_get(b, "note");
+	if (note && note->type == J_STR) {
+		st->server_notes = true;
+		if (!it->want_note) item_set_str(&it->note, note->str);
+	}
 	snprintf(it->published, sizeof(it->published), "%.10s", json_str(b, "published", ""));
 	snprintf(it->updated, sizeof(it->updated), "%s", json_str(b, "updated", ""));
 	snprintf(it->created, sizeof(it->created), "%s", json_str(b, "created", ""));

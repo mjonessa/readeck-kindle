@@ -919,6 +919,14 @@ void contents_draw(void)
 	snprintf(sub, sizeof(sub), "%s \xC2\xB7 %zu pages", it ? it->title : "", A.L.npages);
 	gfx_text(S(24), y + S(14), G.W - S(48), sub, TX_ITALIC, S(15), AL_LEFT);
 	y += S(44);
+	if (A.contents_tab == 1 && A.st.server_notes && it) {
+		char* l = malloc(strlen(it->note) + 40);
+		if (!l) abort();
+		sprintf(l, it->note[0] ? "Note: %s" : "Add a note on the whole article\xE2\x80\xA6", it->note);
+		ui_button(S(24), y, G.W - S(48), S(46), l, BTN_THIN, S(15), A_CT_NOTE, 0);
+		free(l);
+		y += S(54);
+	}
 	if (A.contents_tab == 2) {
 		char l[260];
 		snprintf(l, sizeof(l), A.find[0] ? "Find: %s" : "Find in this article\xE2\x80\xA6", A.find);
@@ -1019,7 +1027,10 @@ void contents_action(const hit* h)
 {
 	if (A.ov == OV_INPUT) {
 		int go = ask_action(h);
-		if (go > 0) {
+		if (go > 0 && A.input_for == INPUT_NOTE) {
+			rk_item* it = cur();
+			if (it) { store_set_note(&A.st, it, A.note); store_save(&A.st); }
+		} else if (go > 0) {
 			snprintf(A.find, sizeof(A.find), "%.199s", A.input);
 			nFH             = -1;
 			A.contents_page = 0;
@@ -1034,6 +1045,7 @@ void contents_action(const hit* h)
 		A.contents_page = 0;
 		if (h->arg == 2 && !A.find[0]) { ask_open(INPUT_FIND_HERE, ""); return; }
 		break;
+	case A_CT_NOTE: if (cur()) note_open(cur()); return;
 	case A_CT_FIND: ask_open(INPUT_FIND_HERE, A.find); return;
 	case A_CT_GOTO: A.page = (size_t) h->arg; reader_save(); A.screen = SCR_READER; app_redraw(true); return;
 	case A_CT_GO:
