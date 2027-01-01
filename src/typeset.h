@@ -50,6 +50,8 @@ size_t ts_page_for_pos(const ts_layout* l, uint32_t block, uint32_t off); /* the
 
 /* Draw one page. hl_cb returns a hatch kind (0-3) for text at (block, off) or -1 */
 typedef int (*ts_hl_cb)(void* u, uint32_t block, uint32_t off);
+/* Decode the pictures on a page ahead of drawing it */
+void ts_preload_page(const doc* d, const ts_layout* l, size_t page);
 void ts_draw_page(const doc* d, const ts_layout* l, size_t page, ts_hl_cb hl, void* u, uint32_t sel_b0, uint32_t sel_o0,
                   uint32_t sel_b1, uint32_t sel_o1);
 

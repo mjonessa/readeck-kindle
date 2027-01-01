@@ -13,7 +13,16 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 - **Rotation**: `gfx_set_turn()` asks FBInk for a quarter turn, reads back the rotation the driver reports, and tries the other quarters until the reported turn matches the one wanted (drivers number them differently). Touch mapping and the page-key order follow the reported turn. Fixed landscape keeps the original behaviour: portrait + 3 in the driver's numbering.
 - **Fonts**: the interface is always DejaVu (Sans when that's the font choice, else Serif), plus DejaVu Sans Mono for code; Serif lacks ★☆✓⌫, so the UI draws those with the mono face. Article text (`TX_BODY`, set by the typesetter on everything but code) uses a separate FBInk font set: the chosen DejaVu face, "My fonts", or one of the Kindle's families from `/usr/java/lib/fonts`, loaded in place and never shipped. They stay out of the interface because they lack symbols it draws (none has ⇧⌫; Palatino, Baskerville and OpenDyslexic lack ▾★☆✓).
 - **Runs vs boxes**: the layout adds up whole-pixel word widths, but an unjustified line is drawn one run (same-style words) at a time, each as one string at the font's exact sub-pixel advances. Left alone, a run ends a few pixels from where its boxes say and squeezes or widens the gap before the next run (an italic word, a link). So on lines with more than one run, the typesetter measures each run as drawn and moves what follows to match, spreading the boxes inside the run so highlights and taps stay under their words (`align_runs`). One-style lines need no extra measuring. The same rounding can still let a long line run a few pixels into the right margin.
-- **Battery**: read through lipc, cached for 60 s and refreshed on wake.
+- **Battery**: read through lipc, once a minute at most and after drawing, so the number can be a page old. After waking it's read first.
+
+## Speed
+- **The screen first**: a page turn draws and refreshes, and nothing else. What waits for the flash or another process (saving the library, reading the battery) is done by `idle_run` once nothing has happened for 1.5 s. Someone leafing through without a pause is saved every 15 s.
+- **Saving without waiting**: `store_save_behind` forks, and the child writes its snapshot of the library. `store_save` waits for that child before it writes, so the two never overlap. Going to sleep, leaving the app and starting a sync still save there and then. A hard restart can lose the last second or two of page turns.
+- **Letters are kept** (`glyph.c`): FBInk works out every letter's outline again each time it's drawn, which was most of the time of a page turn. We keep the shapes (up to 4 MB) and write to the 8-bit framebuffer directly. Measuring and placing follow `fbink_print_ot` exactly, and `make ui-test` checks that the two look the same pixel for pixel. Wrapped or centred boxes, line breaks and other framebuffers still go to FBInk. `RK_FBINK_TEXT=1` sends it everything.
+- **Pictures are kept** as drawn (6 of them, up to 6 MB), and the next page's are decoded while the screen is idle. FBInk can only draw on the screen, so that's done there and what was under it is put back. The panel isn't asked to refresh, so it doesn't show.
+- **A sync gives way**: its process and the curl it starts run at a lower CPU and disk priority, and its progress line is repainted once a second at most.
+- **Only what changed**: a sync saves the library after every step, and `store_save` leaves the file alone when it would come out the same. Settings are saved when the screen is idle (the sign-in straight away), fonts are loaded again only when another one is picked, and dark pages or other page buttons don't lay the article out again. A letter typed redraws only its field, and a tap in Settings only the rows it changed. Those use the quick black-and-white refresh (`app_refresh_part`); once the screen is idle the same lines are refreshed again with greys, which smooths the letters.
+- **Long words**: `split_long` cuts a word wider than the line by trying lengths that end on a whole character. Chinese and Japanese paragraphs are one such word. Up to v0.7.0 the search could stop moving inside a character, which froze the app.
 
 ## HTTP
 - The device's curl does the HTTP, with its config on stdin: the token never appears in the process list. TLS and CA handling stay out of our binary.
@@ -23,7 +32,7 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 - `http_unreachable()` separates "the server can't be reached" from "this one request died" (timeout, dropped connection).
 
 ## Library and locking
-- `data/library.json` holds metadata and local state; articles are in `data/articles/<id>.html`, images in `data/img/<id>/`, highlights in `data/hl/<id>.json`.
+- `data/library.json` holds metadata and local state; articles are in `data/articles/<id>.html`, images in `data/img/<id>/`, highlights in `data/hl/<id>.json`. An article without highlights has no such file; a sync removes the empty ones older versions made.
 - Saves are atomic (temp file, fsync, rename) and keep the previous copy as `library.json.bak`. An unreadable library (cut short by a hard restart) is set aside as `.bad` and the backup is loaded. If a save fails (disk full), the previous file goes back in place. `data/token` is written only when it changes, also atomically.
 - **The article on screen** is named in `data/.open`. A sync leaves its files alone, and keeps it for one more sync if it was archived elsewhere (`archive_sent`). If it was deleted in Readeck, its files go when it's closed.
 - **One writer at a time**: `store_lock()` takes `flock` on `data/.lock`. The app holds it for its whole run. `rk-cli` (KUAL "Sync in background", the background-sync helper) takes it for each command: `sync` skips if it can't (`rc=-3 busy`), other commands wait up to 30 s. The app waits for a running `rk-cli` sync at startup (up to 10 min, with a message) rather than load a library that's about to be replaced. The app's own background sync is a forked child, so it shares the app's lock.
@@ -96,6 +105,8 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
 
 ## Settings
 - `config.ini` (optional) plus `data/settings.json`, which the app writes and which wins.
+- The pages are made of rows (`form_*` in `screens_settings.c`): a label, and its choices in one column. A row that doesn't apply says why instead of going away, so nothing moves. Each row keeps a checksum of what it showed, and `form_redraw` refreshes only the rows whose checksum changed.
+- The reading rows come from `reading_row`/`reading_set`, which the **Aa Text** sheet uses too.
 
 ## Updates
 - **Check for update** reads the repo's latest GitHub release. It only installs a newer version (numeric compare; "dev" builds take any release). It needs both `readeck-kindle.zip` and `readeck-kindle.sha256`, and installs only if the SHA-256 matches. The checksum file's name mustn't contain ".zip": v0.5.0 and older install the last asset whose name does.
@@ -138,7 +149,7 @@ Target: Kindle Oasis, FW 5.16.3+ (hard-float → koxtoolchain `kindlehf`). Stand
   - the updater and undo scripts;
   - the boot-job script.
 - `make real-test`: the main scenarios against a real Readeck in Docker (`tools/test_readeck.sh`). It covers saving links, a first sync with images, pushing every kind of change (highlight included), incremental pull, server deletes, a collection as the source, and OAuth approved through Readeck's own web page. CI runs it on every push and weekly against the latest image.
-- `make ui-test`: the real app on a fake 1264×1680 framebuffer (`tools/fakefb.c`, an LD_PRELOAD shim), driven by `RK_SCRIPT`, with screenshots in `build/shots/`.
+- `make ui-test`: first `tools/text_test.sh` compares our text with FBInk's. Then the real app on a fake 1264×1680 framebuffer (`tools/fakefb.c`, an LD_PRELOAD shim), driven by `RK_SCRIPT`, with screenshots in `build/shots/`.
 
 ## Ideas not started
 - Picture bookmarks.

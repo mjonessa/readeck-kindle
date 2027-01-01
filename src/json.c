@@ -76,12 +76,10 @@ static char* parse_string_raw(jp* s)
 	sbuf b;
 	sb_init(&b);
 	while (*s->p && *s->p != '"') {
+		size_t n = strcspn(s->p, "\"\\");
+		if (n) { sb_putn(&b, s->p, n); s->p += n; continue; }
+		s->p++;
 		char c = *s->p++;
-		if (c != '\\') {
-			sb_putc(&b, c);
-			continue;
-		}
-		c = *s->p++;
 		switch (c) {
 		case '"': sb_putc(&b, '"'); break;
 		case '\\': sb_putc(&b, '\\'); break;
@@ -263,7 +261,12 @@ void sb_putn(sbuf* b, const char* s, size_t n)
 	b->len += n;
 	b->s[b->len] = '\0';
 }
-void sb_putc(sbuf* b, char c) { sb_putn(b, &c, 1); }
+void sb_putc(sbuf* b, char c)
+{
+	if (b->len + 2 > b->cap) sb_grow(b, 1);
+	b->s[b->len++] = c;
+	b->s[b->len]   = '\0';
+}
 void sb_puts(sbuf* b, const char* s) { sb_putn(b, s, strlen(s)); }
 
 void sb_printf(sbuf* b, const char* fmt, ...)
@@ -283,17 +286,18 @@ void sb_printf(sbuf* b, const char* fmt, ...)
 void sb_json_str(sbuf* b, const char* s)
 {
 	sb_putc(b, '"');
-	for (; s && *s; s++) {
-		unsigned char c = (unsigned char) *s;
+	while (s && *s) {
+		size_t n = 0; /* most of it needs no escaping */
+		while ((unsigned char) s[n] >= 0x20 && s[n] != '"' && s[n] != '\\') n++;
+		if (n) { sb_putn(b, s, n); s += n; continue; }
+		unsigned char c = (unsigned char) *s++;
 		switch (c) {
 		case '"': sb_puts(b, "\\\""); break;
 		case '\\': sb_puts(b, "\\\\"); break;
 		case '\n': sb_puts(b, "\\n"); break;
 		case '\r': sb_puts(b, "\\r"); break;
 		case '\t': sb_puts(b, "\\t"); break;
-		default:
-			if (c < 0x20) sb_printf(b, "\\u%04x", c);
-			else sb_putc(b, (char) c);
+		default: sb_printf(b, "\\u%04x", c);
 		}
 	}
 	sb_putc(b, '"');

@@ -5,14 +5,14 @@
 #   make dist      kindle + dist/readeck-kindle.zip (unzip into /mnt/us/extensions/)
 #   make host      native build: app (runs on a fake framebuffer), CLI, typesetter check
 #   make test      sync tests against the mock server (ASan/UBSan)
-#   make ui-test   drives the real app on a fake Oasis screen, writes screenshots to build/shots
+#   make ui-test   checks that our text looks as FBInk's does, then drives the real app on a fake Oasis screen, writes screenshots to build/shots
 #   make real-test sync tests against a real Readeck in Docker (READECK_IMAGE= to pick a version)
 
 CROSS_TC   ?= arm-kindlehf-linux-gnueabihf
 FBINK_DIR  ?= third_party/FBInk
 FBINK_REV  ?= bab62e9
 CORE := src/json.c src/http.c src/store.c src/sync.c src/config.c src/html.c src/api.c src/search.c src/dict.c
-APP  := src/main.c src/screens_lib.c src/screens_settings.c src/screens_reader.c src/ui.c src/gfx.c src/input.c \
+APP  := src/main.c src/screens_lib.c src/screens_settings.c src/screens_reader.c src/ui.c src/gfx.c src/glyph.c src/input.c \
         src/device.c src/setupd.c src/typeset.c src/sha256.c third_party/qrcodegen/qrcodegen.c
 CFLAGS ?= -O2
 CFLAGS += -std=gnu11 -Wall -Wextra -Wno-format-truncation
@@ -66,7 +66,7 @@ dist: kindle
 host: build/host/libfbink.a
 	gcc $(CFLAGS) -g -I$(FBINK_DIR) -o build/host/readeck $(APP) $(CORE) build/host/libfbink.a -lm -ldl
 	gcc $(CFLAGS) -g -o build/host/rk-cli tools/cli.c $(CORE) -lm
-	gcc $(CFLAGS) -g -I$(FBINK_DIR) -o build/host/render-test tools/render_test.c src/json.c src/html.c src/typeset.c src/gfx.c build/host/libfbink.a -lm -ldl
+	gcc $(CFLAGS) -g -I$(FBINK_DIR) -o build/host/render-test tools/render_test.c src/json.c src/html.c src/typeset.c src/gfx.c src/glyph.c build/host/libfbink.a -lm -ldl
 	gcc -shared -fPIC -O2 -o build/host/fakefb.so tools/fakefb.c -ldl
 
 test:
@@ -82,7 +82,9 @@ real-test:
 ui-test: linux-only build/host/libfbink.a
 	mkdir -p build/host
 	gcc $(CFLAGS) -g $(SAN) -I$(FBINK_DIR) -o build/host/readeck-asan $(APP) $(CORE) build/host/libfbink.a -lm -ldl
+	gcc $(CFLAGS) -g $(SAN) -I$(FBINK_DIR) -o build/host/text-test tools/text_test.c src/json.c src/gfx.c src/glyph.c build/host/libfbink.a -lm -ldl
 	gcc -shared -fPIC -O2 -o build/host/fakefb.so tools/fakefb.c -ldl
+	sh tools/text_test.sh build/host/text-test build/host/fakefb.so
 	sh tools/ui_smoke.sh build/host/readeck-asan build/host/fakefb.so
 
 clean:

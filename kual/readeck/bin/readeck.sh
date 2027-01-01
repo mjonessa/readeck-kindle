@@ -70,7 +70,7 @@ run() {
 		eips -c >/dev/null 2>&1 || true
 	fi
 	rm -f "$PIDF"
-	# background sync helper (experimental), if switched on in Device settings
+	# background sync helper (experimental), if switched on in Settings, Syncing
 	if [ -f "$BASE/data/schedule" ] && ! grep -q off "$BASE/data/schedule"; then
 		"$BASE/bin/scheduler.sh" </dev/null >/dev/null 2>&1 &
 	fi

@@ -1,6 +1,8 @@
 #define _GNU_SOURCE /* RTLD_DEFAULT; older glibc (Kindle toolchain) only exposes it with this */
 #include "gfx.h"
 
+#include "glyph.h"
+
 #include <fbink.h>
 
 #include <dlfcn.h>
@@ -8,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 gfx_info G;
 
@@ -19,6 +22,7 @@ static bool          have_mono;
 static FBInkOTConfig body_ot; /* the reading font (TX_BODY), when it isn't the interface font */
 static bool          have_body;
 static uint32_t      portrait_rota;
+static gl_target     screen; /* where glyph.c draws; px NULL: FBInk draws all the text */
 
 /* ---- width cache ---- */
 typedef struct {
@@ -77,6 +81,19 @@ static wc_entry* wc_find(const char* s, uint8_t f, int px, bool insert)
 
 /* ---- setup ---- */
 
+/* glyph.c draws straight into the framebuffer, if it's the plain 8-bit one every Kindle that runs
+ * this has. RK_FBINK_TEXT=1 leaves all text to FBInk (to compare). */
+static void find_screen(void)
+{
+	memset(&screen, 0, sizeof(screen));
+	if (state.pixel_format != FBINK_PXFMT_Y8 || state.is_kindle_legacy || getenv("RK_FBINK_TEXT")) return;
+	if ((int) state.screen_width != G.W || (int) state.screen_height != G.H || state.view_vert_origin || state.view_hori_origin) return;
+	size_t         size = 0;
+	unsigned char* px   = fbink_get_fb_pointer(fbfd, &size);
+	if (!px) return;
+	screen = (gl_target){ px, size, G.W, G.H, (int) state.scanline_stride };
+}
+
 int gfx_open(int dpi_override)
 {
 	fbfd = fbink_open();
@@ -91,8 +108,11 @@ int gfx_open(int dpi_override)
 	if (dpi_override <= 0 && state.screen_dpi >= 200) G.dpi = (int) state.screen_dpi;
 	G.hw_invert      = state.can_hw_invert;
 	portrait_rota    = state.current_rota;
+	find_screen();
 	return 0;
 }
+
+static void pics_clear(void);
 
 void gfx_close(void)
 {
@@ -101,6 +121,9 @@ void gfx_close(void)
 	if (have_mono) fbink_free_ot_fonts_v2(&mono_ot);
 	if (have_body) fbink_free_ot_fonts_v2(&body_ot);
 	have_body = false;
+	gl_free();
+	pics_clear();
+	memset(&screen, 0, sizeof(screen));
 	fbink_close(fbfd);
 	fbfd = -1;
 	wc_clear();
@@ -110,15 +133,24 @@ int gfx_load_fonts(const char* const reg[4], const char* mono)
 {
 	static const FONT_STYLE_T st[4] = { FNT_REGULAR, FNT_ITALIC, FNT_BOLD, FNT_BOLD_ITALIC };
 	fbink_free_ot_fonts();
+	gl_set_fonts(GL_UI, NULL);
+	gl_set_fonts(GL_MONO, NULL);
 	if (fbink_add_ot_font(reg[0], FNT_REGULAR)) return -1;
-	for (int i = 1; i < 4; i++)
-		if (!reg[i] || fbink_add_ot_font(reg[i], st[i])) fbink_add_ot_font(i == 3 && reg[2] ? reg[2] : reg[0], st[i]);
+	const char* got[4] = { reg[0] }; /* the faces FBInk took, for glyph.c */
+	for (int i = 1; i < 4; i++) {
+		got[i] = reg[i];
+		if (reg[i] && !fbink_add_ot_font(reg[i], st[i])) continue;
+		got[i] = i == 3 && reg[2] ? reg[2] : reg[0];
+		if (fbink_add_ot_font(got[i], st[i])) got[i] = NULL;
+	}
+	gl_set_fonts(GL_UI, got);
 	if (have_mono) fbink_free_ot_fonts_v2(&mono_ot);
 	memset(&mono_ot, 0, sizeof(mono_ot));
 	have_mono = mono && !fbink_add_ot_font_v2(mono, FNT_REGULAR, &mono_ot);
 	if (have_mono) {
 		fbink_add_ot_font_v2(mono, FNT_BOLD, &mono_ot);
 		fbink_add_ot_font_v2(mono, FNT_ITALIC, &mono_ot);
+		gl_set_fonts(GL_MONO, (const char* const[4]){ mono, NULL, mono, NULL });
 	}
 	wc_clear();
 	return 0;
@@ -131,15 +163,21 @@ int gfx_load_body_font(const char* const reg[4])
 	memset(&body_ot, 0, sizeof(body_ot));
 	have_body = false;
 	wc_clear();
+	gl_set_fonts(GL_BODY, NULL);
 	if (!reg || !reg[0]) return -1;
 	if (fbink_add_ot_font_v2(reg[0], FNT_REGULAR, &body_ot)) {
 		fbink_free_ot_fonts_v2(&body_ot);
 		memset(&body_ot, 0, sizeof(body_ot));
 		return -1;
 	}
-	for (int i = 1; i < 4; i++)
-		if (!reg[i] || fbink_add_ot_font_v2(reg[i], st[i], &body_ot))
-			fbink_add_ot_font_v2(i == 3 && reg[2] ? reg[2] : reg[0], st[i], &body_ot);
+	const char* got[4] = { reg[0] };
+	for (int i = 1; i < 4; i++) {
+		got[i] = reg[i];
+		if (reg[i] && !fbink_add_ot_font_v2(reg[i], st[i], &body_ot)) continue;
+		got[i] = i == 3 && reg[2] ? reg[2] : reg[0];
+		if (fbink_add_ot_font_v2(got[i], st[i], &body_ot)) got[i] = NULL;
+	}
+	gl_set_fonts(GL_BODY, got);
 	have_body = true;
 	return 0;
 }
@@ -161,6 +199,7 @@ static int set_quarter(int q)
 	G.H    = (int) state.screen_height;
 	if (G.rotation && G.W < G.H) { int t = G.W; G.W = G.H; G.H = t; } /* fake fb / odd drivers */
 	if (!G.rotation && G.W > G.H) { int t = G.W; G.W = G.H; G.H = t; }
+	find_screen();
 	return 0;
 }
 
@@ -215,8 +254,21 @@ static void ot_setup(FBInkOTConfig* ot, uint8_t flags, int px)
 	}
 }
 
+/* The same choice of font as ot_setup, for glyph.c */
+static int gl_font(uint8_t flags, int* face)
+{
+	static const int FACE[4] = { 0, 2, 1, 3 }; /* by bold, italic bits */
+	*face = FACE[flags & (TX_BOLD | TX_ITALIC)];
+	if ((flags & TX_MONO) && have_mono) { *face = flags & TX_BOLD ? 2 : 0; return GL_MONO; }
+	return (flags & TX_BODY) && have_body ? GL_BODY : GL_UI;
+}
+
 static int measure_raw(const char* s, uint8_t flags, int px)
 {
+	if (screen.px) {
+		int face, set = gl_font(flags, &face), w = gl_width(set, face, px, s, G.W);
+		if (w >= 0) return w;
+	}
 	FBInkOTConfig ot;
 	ot_setup(&ot, flags, px);
 	ot.compute_only   = true;
@@ -252,9 +304,21 @@ int gfx_space_width(uint8_t flags, int px)
 
 static bool white_text;
 
+static void link_line(int x, int y, int w, int px) { gfx_fill(x, y + px + px / 10, w, px / 16 > 1 ? px / 16 : 1, 0x55); }
+
 static int print_at(int x, int y, int box_w, int box_h, const char* s, uint8_t flags, int px, bool centered, bool measure)
 {
 	if (box_w <= 4 || box_h <= 0) return -1;
+	if (screen.px && !centered && !measure) {
+		int     face, set = gl_font(flags, &face), w = 0;
+		int     bw = x + box_w > G.W ? G.W - x : box_w, bh = y + box_h > G.H ? G.H - y : box_h;
+		uint8_t fg = (uint8_t) ((white_text ? 0xFF : 0x00) ^ (base.is_inverted ? 0xFF : 0x00));
+		int     h  = gl_draw(&screen, set, face, px, s, x, y, bw, bh, fg, &w);
+		if (h >= 0) {
+			if ((flags & TX_LINK) && w) link_line(x, y, w, px);
+			return h;
+		}
+	}
 	FBInkOTConfig ot;
 	ot_setup(&ot, flags, px);
 	ot.margins.top    = (short) y;
@@ -273,7 +337,7 @@ static int print_at(int x, int y, int box_w, int box_h, const char* s, uint8_t f
 	if ((flags & TX_LINK) && !measure && fit.bbox.width) {
 		int uw = (int) fit.bbox.width;
 		int ux = centered ? x + (box_w - uw) / 2 : x;
-		gfx_fill(ux, y + px + px / 10, uw, px / 16 > 1 ? px / 16 : 1, 0x55);
+		link_line(ux, y, uw, px);
 	}
 	return (int) fit.bbox.height;
 }
@@ -526,7 +590,81 @@ int gfx_image_size(const char* path, int* w, int* h)
 	return (*w > 0 && *h > 0) ? 0 : -1;
 }
 
-int gfx_image(const char* path, int x, int y, int w, int h)
+/* Pictures as they were drawn. Decoding and scaling a photo takes longer than anything else on a
+ * page, and the page is drawn again for every menu, highlight and page back. */
+#define PICS 6
+#define PICS_MAX (6u << 20)
+static struct {
+	char     path[1300];
+	int      w, h;
+	off_t    size;
+	time_t   at;
+	uint8_t* px;
+	unsigned used;
+} pics[PICS];
+static unsigned pic_clock;
+
+static void copy_rect(uint8_t* mem, int x, int y, int w, int h, bool to_screen)
+{
+	for (int j = 0; j < h; j++) {
+		uint8_t* row = screen.px + (size_t) (y + j) * (size_t) screen.stride + x;
+		if (to_screen) memcpy(row, mem + (size_t) j * (size_t) w, (size_t) w);
+		else memcpy(mem + (size_t) j * (size_t) w, row, (size_t) w);
+	}
+}
+
+static void pics_clear(void)
+{
+	for (int i = 0; i < PICS; i++) { free(pics[i].px); pics[i].px = NULL; }
+}
+
+static bool on_screen(int x, int y, int w, int h)
+{
+	return screen.px && x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= screen.w && y + h <= screen.h;
+}
+
+static uint8_t* pic_find(const char* path, int w, int h, const struct stat* st)
+{
+	for (int i = 0; i < PICS; i++)
+		if (pics[i].px && pics[i].w == w && pics[i].h == h && pics[i].size == st->st_size && pics[i].at == st->st_mtime &&
+		    !strcmp(pics[i].path, path)) {
+			pics[i].used = ++pic_clock;
+			return pics[i].px;
+		}
+	return NULL;
+}
+
+/* Keep what's now on the screen at x, y; the ones not used for longest make room */
+static void pic_keep(const char* path, int x, int y, int w, int h, const struct stat* st)
+{
+	size_t need = (size_t) w * (size_t) h;
+	if (need > PICS_MAX || strlen(path) >= sizeof(pics[0].path)) return;
+	int slot;
+	for (;;) {
+		size_t total = 0;
+		int    old   = -1;
+		slot         = -1;
+		for (int i = 0; i < PICS; i++) {
+			if (!pics[i].px) { slot = i; continue; }
+			total += (size_t) pics[i].w * (size_t) pics[i].h;
+			if (old < 0 || pics[i].used < pics[old].used) old = i;
+		}
+		if (slot >= 0 && total + need <= PICS_MAX) break;
+		free(pics[old].px);
+		pics[old].px = NULL;
+	}
+	pics[slot].px = malloc(need);
+	if (!pics[slot].px) return;
+	copy_rect(pics[slot].px, x, y, w, h, false);
+	snprintf(pics[slot].path, sizeof(pics[slot].path), "%s", path);
+	pics[slot].w    = w;
+	pics[slot].h    = h;
+	pics[slot].size = st->st_size;
+	pics[slot].at   = st->st_mtime;
+	pics[slot].used = ++pic_clock;
+}
+
+static int print_image(const char* path, int x, int y, int w, int h)
 {
 	FBInkConfig c   = base;
 	c.no_refresh    = true;
@@ -536,6 +674,34 @@ int gfx_image(const char* path, int x, int y, int w, int h)
 	c.is_nightmode  = false;
 	c.is_inverted   = false; /* keep photos positive in dark mode */
 	return fbink_print_image(fbfd, path, (short) x, (short) y, &c);
+}
+
+int gfx_image(const char* path, int x, int y, int w, int h)
+{
+	struct stat st;
+	bool        keep = on_screen(x, y, w, h) && !stat(path, &st);
+	uint8_t*    px   = keep ? pic_find(path, w, h, &st) : NULL;
+	if (px) { copy_rect(px, x, y, w, h, true); return 0; }
+	int rc = print_image(path, x, y, w, h);
+	if (rc >= 0 && keep) pic_keep(path, x, y, w, h, &st);
+	return rc;
+}
+
+/* FBInk can only draw on the screen, so that's where it's done, and what was there is put back. The
+ * panel shows nothing of it: it only looks at this memory when it's asked to refresh, and the last
+ * refresh has to be over. */
+void gfx_image_preload(const char* path, int w, int h)
+{
+	struct stat st;
+	if (!on_screen(0, 0, w, h) || stat(path, &st) || pic_find(path, w, h, &st)) return;
+	uint8_t* under = malloc((size_t) w * (size_t) h);
+	if (!under) return;
+	fbink_wait_for_complete(fbfd, LAST_MARKER);
+	copy_rect(under, 0, 0, w, h, false);
+	int rc = print_image(path, 0, 0, w, h);
+	if (rc >= 0) pic_keep(path, 0, 0, w, h, &st);
+	copy_rect(under, 0, 0, w, h, true);
+	free(under);
 }
 
 /* ---- refresh ---- */

@@ -4,12 +4,14 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 void item_set_str(char** dst, const char* src)
@@ -46,8 +48,13 @@ rk_item* store_find(rk_store* s, const char* id)
 {
 	char clean[64];
 	copy_id(clean, sizeof(clean), id);
-	for (size_t i = 0; i < s->count; i++)
-		if (!strcmp(s->items[i].id, clean)) return &s->items[i];
+	/* lists from Readeck come in much the same order as last time: start after the last one found */
+	for (size_t k = 0, i = s->at; k < s->count; k++, i++) {
+		if (i >= s->count) i = 0;
+		if (strcmp(s->items[i].id, clean)) continue;
+		s->at = i + 1;
+		return &s->items[i];
+	}
 	return NULL;
 }
 
@@ -109,19 +116,33 @@ void store_delete_files(rk_store* s, rk_item* it)
 	char p[1200];
 	store_article_path(s, it->id, p, sizeof(p));
 	unlink(p);
+	store_delete_images(s, it);
+	it->downloaded = false;
+	it->bytes      = 0;
+}
+
+void store_delete_images(rk_store* s, rk_item* it)
+{
+	char p[1200];
 	store_image_dir(s, it->id, p, sizeof(p));
 	rm_tree(p);
-	it->downloaded  = false;
-	it->images_done = false;
+	it->images_done = false; /* so they come back once downloads are on again */
 	it->image_tries = 0;
-	it->bytes       = 0;
 }
 
 void store_set_open(rk_store* s, const char* id)
 {
 	char p[1200];
 	snprintf(p, sizeof(p), "%s/.open", s->dir);
-	if (id) { write_file_atomic(p, id, strlen(id)); return; }
+	if (id) { /* only matters while we run: no waiting for the flash, as write_file_atomic does */
+		char tmp[1300];
+		snprintf(tmp, sizeof(tmp), "%s.tmp", p);
+		FILE* f  = fopen(tmp, "w");
+		bool  ok = f && fputs(id, f) >= 0;
+		if (f && fclose(f)) ok = false;
+		if (!ok || rename(tmp, p)) unlink(tmp);
+		return;
+	}
 	char* was = read_file(p, NULL);
 	unlink(p);
 	/* deleted in Readeck while it was on screen: its files were left for the reader, and go now */
@@ -187,12 +208,52 @@ void store_reset(rk_store* s)
 	s->server_oauth = s->server_notes = false;
 }
 
+/* Articles with highlights to send; with others_only, those with nothing else to send */
+static int hl_pending(const rk_store* s, bool others_only)
+{
+	char(*ids)[64];
+	size_t n = store_hl_ids(s, &ids);
+	int    k = 0;
+	for (size_t i = 0; i < n; i++) {
+		const rk_item* it = store_find((rk_store*) s, ids[i]);
+		k += it && !(others_only && item_pending(it)) && hl_any_pending(s, ids[i]);
+	}
+	free(ids);
+	return k;
+}
+
 int store_unsent(const rk_store* s)
 {
 	int n = links_count(s);
-	for (size_t i = 0; i < s->count; i++) n += item_pending(&s->items[i]) || hl_any_pending(s, s->items[i].id);
+	for (size_t i = 0; i < s->count; i++) n += item_pending(&s->items[i]);
+	return n + hl_pending(s, true);
+}
+
+/* Few articles have a highlights file: look at those there are, not for one per article */
+size_t store_hl_ids(const rk_store* s, char (**out)[64])
+{
+	char p[1200];
+	*out = NULL;
+	snprintf(p, sizeof(p), "%s/hl", s->dir);
+	DIR* d = opendir(p);
+	if (!d) return 0;
+	size_t         n = 0, cap = 0;
+	struct dirent* e;
+	while ((e = readdir(d))) {
+		size_t l = strlen(e->d_name);
+		if (l < 6 || l - 5 >= sizeof(**out) || strcmp(e->d_name + l - 5, ".json")) continue;
+		if (n == cap) {
+			cap  = cap ? cap * 2 : 32;
+			*out = realloc(*out, cap * sizeof(**out));
+			if (!*out) abort();
+		}
+		snprintf((*out)[n++], sizeof(**out), "%.*s", (int) (l - 5), e->d_name);
+	}
+	closedir(d);
 	return n;
 }
+
+int store_hl_pending(const rk_store* s) { return hl_pending(s, false); }
 
 static size_t du(const char* path)
 {
@@ -299,6 +360,17 @@ void store_sweep_partial(rk_store* s)
 	sweep_dir(p, false);
 	snprintf(p, sizeof(p), "%s/img", s->dir);
 	sweep_dir(p, true);
+	/* up to v0.7.0 every article got a highlights file, mostly "[]" */
+	char(*ids)[64];
+	int    lock = hl_lock(s);
+	size_t n    = store_hl_ids(s, &ids);
+	for (size_t i = 0; i < n; i++) {
+		struct stat sb;
+		store_hl_path(s, ids[i], p, sizeof(p));
+		if (!stat(p, &sb) && sb.st_size <= 4) unlink(p);
+	}
+	free(ids);
+	hl_unlock(lock);
 }
 
 int store_open(rk_store* s, const char* dir)
@@ -410,8 +482,31 @@ int store_open_file(rk_store* s, const char* dir, const char* file)
 
 #define JB(b) ((b) ? "true" : "false")
 
+static pid_t saver = -1; /* store_save_behind's child */
+
+/* Nothing else may write the library until this is done. In a child (a sync) the saver isn't ours to
+ * wait for, and it's writing another file. */
+static void saver_wait(void)
+{
+	while (saver > 0 && waitpid(saver, NULL, 0) < 0 && errno == EINTR) {}
+	saver = -1;
+}
+
+/* Waiting for the flash can take from a tenth of a second to seconds while a sync is writing too.
+ * A child gets a snapshot of the library and does the waiting. */
+bool store_save_behind(rk_store* s)
+{
+	if (saver > 0 && !waitpid(saver, NULL, WNOHANG)) return false;
+	saver = fork();
+	if (saver < 0) return !store_save(s);
+	if (!saver) _exit(store_save(s) ? 1 : 0);
+	s->saved_len = 0; /* what's in the file is the child's doing now */
+	return true;
+}
+
 int store_save(rk_store* s)
 {
+	saver_wait();
 	sbuf b;
 	sb_init(&b);
 	sb_puts(&b, "{\"version\":2,\"server_version\":");
@@ -468,6 +563,18 @@ int store_save(rk_store* s)
 	sb_puts(&b, "\n]}\n");
 	char p[1200];
 	snprintf(p, sizeof(p), "%s/%s", s->dir, s->file[0] ? s->file : "library.json");
+	/* A sync saves at every step, and most change nothing: the flash can be left alone then */
+	uint64_t sum = 1469598103934665603ULL;
+	for (size_t i = 0; i < b.len; i += 8) {
+		uint64_t v = 0;
+		memcpy(&v, b.s + i, b.len - i < 8 ? b.len - i : 8);
+		sum = (sum ^ v) * 1099511628211ULL;
+		sum ^= sum >> 32;
+	}
+	if (b.len == s->saved_len && sum == s->saved_sum && !strcmp(s->file, s->saved_file) && !access(p, F_OK)) {
+		sb_free(&b);
+		return 0;
+	}
 	/* keep the previous good copy: if a hard restart leaves the new file short, store_open falls
 	 * back to it */
 	char bak[1300];
@@ -480,6 +587,9 @@ int store_save(rk_store* s)
 	}
 	int dfd = open(s->dir, O_RDONLY);
 	if (dfd >= 0) { fsync(dfd); close(dfd); } /* make the renames stick too */
+	s->saved_len = rc ? 0 : b.len;
+	s->saved_sum = sum;
+	snprintf(s->saved_file, sizeof(s->saved_file), "%s", s->file);
 	sb_free(&b);
 	return rc;
 }
@@ -761,6 +871,9 @@ int hl_load(const rk_store* s, const char* id, rk_highlights* out)
 
 int hl_save(const rk_store* s, const char* id, const rk_highlights* h)
 {
+	char p[1200];
+	store_hl_path(s, id, p, sizeof(p));
+	if (!h->n) return unlink(p) && errno != ENOENT ? -1 : 0; /* no file is no highlights */
 	sbuf b;
 	sb_init(&b);
 	sb_puts(&b, "[");
@@ -779,8 +892,6 @@ int hl_save(const rk_store* s, const char* id, const rk_highlights* h)
 		sb_printf(&b, ",\"dirty\":%s,\"deleted\":%s,\"created\":%ld}", JB(x->dirty), JB(x->deleted), (long) x->created);
 	}
 	sb_puts(&b, "\n]\n");
-	char p[1200];
-	store_hl_path(s, id, p, sizeof(p));
 	int rc = write_file_atomic(p, b.s, b.len);
 	sb_free(&b);
 	return rc;

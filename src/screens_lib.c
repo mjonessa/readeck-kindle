@@ -109,8 +109,7 @@ int lib_build_visible(void)
 	}
 	if (!shuffle_key) shuffle_key = (long) time(NULL);
 	qsort(A.vis, A.nvis, sizeof(size_t), cmp_items);
-	A.hl_unsent = links_count(&A.st) > 0;
-	for (size_t i = 0; i < A.st.count && !A.hl_unsent; i++) A.hl_unsent = hl_any_pending(&A.st, A.st.items[i].id);
+	A.hl_unsent = links_count(&A.st) > 0 || store_hl_pending(&A.st) > 0;
 	return (int) A.nvis;
 }
 
@@ -252,6 +251,11 @@ void lib_draw_sync_line(void)
 {
 	if (sync_line_y < 0 || A.asleep) return;
 	if (!A.sync_msg[0]) { app_redraw(false); return; }
+	/* each repaint holds up the screen for the next tap, and a sync can report many times a second */
+	static long last;
+	long        now = app_ms();
+	if (last && now - last < 1000) return;
+	last = now;
 	int h = S(26);
 	gfx_fill(S(28), sync_line_y - S(2), G.W - S(200), h, 0xFF);
 	gfx_text(S(28), sync_line_y, G.W - S(200), A.sync_msg, TX_ITALIC, S(14), AL_LEFT);
@@ -458,7 +462,7 @@ static void item_action(int act)
 		A.ov = OV_NONE;
 		break;
 	}
-	store_save(&A.st);
+	app_save_soon();
 	lib_build_visible();
 	app_redraw(false);
 }
@@ -486,7 +490,7 @@ void lib_action(const hit* h, const in_event* ev)
 		int go = ask_action(h);
 		if (go > 0 && A.input_for == INPUT_NOTE) {
 			rk_item* it = store_find(&A.st, A.item_id);
-			if (it) { store_set_note(&A.st, it, A.note); store_save(&A.st); }
+			if (it) { store_set_note(&A.st, it, A.note); app_save_soon(); }
 		} else if (go > 0) lib_find(A.input);
 		if (go > 0) lib_build_visible();
 		if (go) app_redraw(go > 0);
@@ -497,7 +501,7 @@ void lib_action(const hit* h, const in_event* ev)
 	case A_LIB_FIND: ask_open(INPUT_FIND, A.lib_filter == 5 ? A.lib_search : ""); break;
 	case A_LIB_BROWSE: browse_open(); break;
 	case A_LIB_SYNC: app_sync(true); break;
-	case A_LIB_SETTINGS: app_set_screen(SCR_SYNC_SETTINGS); break;
+	case A_LIB_SETTINGS: app_set_screen(SCR_SETTINGS); break;
 	case A_LIB_EXIT: A.running = false; break;
 	case A_LIB_FILTER:
 		A.lib_filter = h->arg;
@@ -679,7 +683,7 @@ void label_pick_action(const hit* h)
 		if (A.label_for == LABEL_FOR_ITEM) {
 			rk_item* it = store_find(&A.st, A.item_id);
 			if (it) store_change_label(&A.st, it, name, !item_has_label(it, name));
-			store_save(&A.st);
+			app_save_soon();
 		} else if (A.label_for == LABEL_FOR_RULE) {
 			snprintf(A.cfg.rule_label, sizeof(A.cfg.rule_label), "%s", name);
 			app_save_settings();
@@ -751,22 +755,14 @@ void note_open(const rk_item* it)
 	ask_open(INPUT_NOTE, it->note);
 }
 
-void ask_draw(void)
+static int ask_extra(void) { return A.input_for == INPUT_NOTE ? S(28) : 0; } /* room for two lines more */
+static int ask_top(void) { return G.H - S(250) - S(170) - ask_extra(); }
+
+/* What's been typed: all that a letter changes */
+static void ask_field(void)
 {
-	static const char* const TITLE[] = { "", "Search your Readeck", "Save a link to Readeck", "Search the Kindle", "Find in this article",
-		                                 "Note on this article" };
-	static const char* const HINT[]  = { "", "Searches titles, text, sites and labels on the server.",
-		                                 "Readeck fetches the page; the Kindle downloads and pins it once it's ready.",
-		                                 "Titles, text, sites, labels and notes of the articles here. No Wi-Fi needed.",
-		                                 "Any of these words.", "It goes to Readeck with the next sync." };
-	int extra = A.input_for == INPUT_NOTE ? S(28) : 0; /* room for two lines more */
-	int kbh = S(250), ph = S(170) + extra, y = G.H - kbh - ph, w = A.input_for;
-	gfx_fill(0, y, G.W, ph, 0xFF);
-	gfx_fill(0, y, G.W, S(2), 0x00);
-	gfx_text(S(20), y + S(16), G.W / 2, TITLE[w], TX_BOLD, S(16), AL_LEFT);
-	ui_button(G.W - S(220), y + S(8), S(100), S(42), "Cancel", BTN_THIN, S(14), A_IN_CANCEL, 0);
-	ui_button(G.W - S(110), y + S(8), S(90), S(42), w == INPUT_LINK || w == INPUT_NOTE ? "Save" : w == INPUT_FIND_HERE ? "Find" : "Search", BTN_PRIMARY, S(14),
-	          A_IN_GO, 0);
+	int extra = ask_extra(), y = ask_top(), w = A.input_for;
+	gfx_fill(S(20), y + S(60), G.W - S(40), S(56) + extra, 0xFF);
 	gfx_frame(S(20), y + S(60), G.W - S(40), S(56) + extra, S(2), 0x00);
 	char t[640];
 	if (w == INPUT_NOTE) { /* the end of it, where the typing happens */
@@ -778,6 +774,24 @@ void ask_draw(void)
 		snprintf(t, sizeof(t), "%s|", A.input);
 		gfx_text(S(32), y + S(60) + (S(56) - S(17)) / 2, G.W - S(64), ui_tail(t, G.W - S(64), 0, S(17)), 0, S(17), AL_LEFT);
 	}
+}
+
+void ask_draw(void)
+{
+	static const char* const TITLE[] = { "", "Search your Readeck", "Save a link to Readeck", "Search the Kindle", "Find in this article",
+		                                 "Note on this article" };
+	static const char* const HINT[]  = { "", "Searches titles, text, sites and labels on the server.",
+		                                 "Readeck fetches the page; the Kindle downloads and pins it once it's ready.",
+		                                 "Titles, text, sites, labels and notes of the articles here. No Wi-Fi needed.",
+		                                 "Any of these words.", "It goes to Readeck with the next sync." };
+	int extra = ask_extra(), kbh = S(250), ph = S(170) + extra, y = ask_top(), w = A.input_for;
+	gfx_fill(0, y, G.W, ph, 0xFF);
+	gfx_fill(0, y, G.W, S(2), 0x00);
+	gfx_text(S(20), y + S(16), G.W / 2, TITLE[w], TX_BOLD, S(16), AL_LEFT);
+	ui_button(G.W - S(220), y + S(8), S(100), S(42), "Cancel", BTN_THIN, S(14), A_IN_CANCEL, 0);
+	ui_button(G.W - S(110), y + S(8), S(90), S(42), w == INPUT_LINK || w == INPUT_NOTE ? "Save" : w == INPUT_FIND_HERE ? "Find" : "Search", BTN_PRIMARY, S(14),
+	          A_IN_GO, 0);
+	ask_field();
 	gfx_text(S(20), y + S(126) + extra, G.W - S(40), HINT[w], TX_ITALIC, S(13), AL_LEFT);
 	keyboard_draw(G.H - kbh, kbh);
 }
@@ -788,12 +802,15 @@ int ask_action(const hit* h)
 	if (h->action == A_SV_KEY && !go) {
 		if (A.input_for == INPUT_NOTE) keyboard_type(A.note, sizeof(A.note), h->arg);
 		else keyboard_type(A.input, sizeof(A.input), h->arg);
-		ui_reset_hits();
-		gfx_clear();
-		if (A.screen == SCR_LIBRARY) lib_draw();
-		else if (A.screen == SCR_CONTENTS) contents_draw();
-		else browse_draw();
-		gfx_refresh(RF_FAST);
+		/* what's above it stays as it is, and taps there do nothing */
+		if (keyboard_changed()) {
+			ui_reset_hits();
+			ask_draw();
+			app_refresh_part(ask_top(), G.H - ask_top());
+		} else {
+			ask_field();
+			app_refresh_part(ask_top() + S(60), S(56) + ask_extra());
+		}
 		return 0;
 	}
 	if (!go && h->action != A_IN_CANCEL) return 0; /* what's underneath is covered */

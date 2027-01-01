@@ -20,8 +20,11 @@ typedef enum {
 	SCR_LIBRARY,
 	SCR_LABELS,
 	SCR_BROWSE,
-	SCR_SYNC_SETTINGS,
-	SCR_DEVICE,
+	SCR_SETTINGS,   /* the menu, and its pages: */
+	SCR_KEEP,       /* articles to keep */
+	SCR_SYNCING,
+	SCR_READING,
+	SCR_DEVICE,     /* this Kindle: storage, exit, updates */
 	SCR_SERVER,
 	SCR_READER,
 	SCR_CONTENTS,
@@ -109,7 +112,8 @@ typedef struct {
 	int       srv_focus;   /* 0 server, 1 token */
 	bool      srv_use_token;
 	bool      kb_shift, kb_sym;
-	int       srv_stage;   /* 0 enter, 1 showing code, 2 done, 3 confirm: unsent changes for the old server */
+	int       srv_stage;   /* 0 enter, 1 showing code, 2 done, 3 confirm: unsent changes for the old server,
+	                       * 4 signed in: shows that, and no keyboard */
 	char      srv_new_token[512]; /* stage 3: what we'd sign in with */
 	int       srv_unsent;
 	oauth_flow flow;
@@ -153,13 +157,12 @@ enum {
 	/* browse */
 	A_BR_BACK = 300, A_BR_TAB, A_BR_SORT, A_BR_LABEL, A_BR_FAVS, A_BR_GET, A_BR_GET_PAGE, A_BR_PREV, A_BR_NEXT, A_BR_RETRY,
 	A_BR_SEARCH, A_BR_CLEAR_SEARCH, A_BR_SAVE_LINK, A_IN_GO, A_IN_CANCEL,
-	/* sync settings */
-	A_SS_BACK = 400, A_SS_DEVICE, A_SS_MODE, A_SS_DEC, A_SS_INC, A_SS_POOL, A_SS_LABEL, A_SS_FAVS, A_SS_SHUFFLE,
+	/* settings */
+	A_ST_BACK = 400, A_ST_GO, A_SS_MODE, A_SS_DEC, A_SS_INC, A_SS_POOL, A_SS_LABEL, A_SS_FAVS, A_SS_SHUFFLE,
 	A_SS_FINISH, A_SS_ENDSCREEN, A_SS_ONOPEN, A_SS_ONEXIT, A_SS_SYNCNOW, A_SS_IMAGES, A_SS_COLL, A_COLL_PICK, A_COLL_NONE,
-	/* device */
-	A_DV_BACK = 500, A_DV_SERVER, A_DV_CLEAR_IMG, A_DV_CLEAR_ALL, A_DV_SCHED, A_DV_EXIT, A_DV_WIFI, A_DV_UPDATE, A_DV_LOG, A_DV_RELAUNCH,
+	A_DV_CLEAR_IMG = 500, A_DV_CLEAR_ALL, A_DV_SCHED, A_DV_EXIT, A_DV_WIFI, A_DV_UPDATE, A_DV_LOG, A_DV_RELAUNCH,
 	/* server */
-	A_SV_BACK = 600, A_SV_FOCUS, A_SV_CONNECT, A_SV_TOGGLE_TOKEN, A_SV_CANCEL, A_SV_KEY, A_SV_SIGNOUT, A_SV_SWITCH, A_SV_STAY,
+	A_SV_BACK = 600, A_SV_FOCUS, A_SV_CONNECT, A_SV_TOGGLE_TOKEN, A_SV_CANCEL, A_SV_KEY, A_SV_SIGNOUT, A_SV_SWITCH, A_SV_STAY, A_SV_CHANGE,
 	/* reader */
 	A_RD_LIBRARY = 700, A_RD_CONTENTS, A_RD_TEXT, A_RD_LIGHT, A_RD_FINISH, A_RD_ARCHIVE, A_RD_SLIDER, A_RD_START,
 	A_TX_ROW, A_TX_DONE, A_FONT_PICK, A_FONT_BACK, A_LT_BRIGHT, A_LT_WARM, A_LT_PRESET, A_LT_DONE,
@@ -172,7 +175,10 @@ enum {
 /* main.c */
 void app_redraw(bool full);
 void app_refresh(bool full);
+void app_refresh_part(int y, int h); /* only these lines: quickly now, and neatly once it's quiet */
 void app_status(const char* msg);
+long app_ms(void);              /* a clock for measuring, in ms */
+void app_save_soon(void);       /* save the library once the screen has been drawn, without waiting for it */
 void app_sync(bool full);       /* full: in the background; false: push only, blocking (exit) */
 void app_sync_auto(void);       /* on wake: sync if the last one is old enough, without a fuss */
 bool app_syncing(void);
@@ -180,7 +186,9 @@ bool app_wifi(void);            /* make sure Wi-Fi is on, remembering if that wa
 void app_wifi_done(void);       /* ...so it can go off again (if that's the setting) */
 void lib_draw_sync_line(void);
 void app_set_screen(screen_id s);
-void app_save_settings(void);
+void app_save_settings(void);     /* once it's quiet */
+void app_save_settings_now(void);
+void app_fonts_changed(void);     /* load them again, whatever they were */
 void app_apply_reading_settings(void);
 int  app_body_px(void);
 void app_clock(char* out, size_t n);
@@ -209,10 +217,8 @@ int  lib_build_visible(void);
 rk_item* lib_next_unread(const char* id); /* what follows this article in the library, NULL if nothing's left */
 
 /* screens_settings.c */
-void ss_draw(void);
-void ss_action(const hit* h);
-void dv_draw(void);
-void dv_action(const hit* h);
+void settings_draw(void);
+void settings_action(const hit* h); /* NULL: a tap beside everything */
 void server_open(void);
 void server_close(void);
 void server_draw(void);
@@ -222,6 +228,7 @@ void server_fd(void);
 void keyboard_draw(int y, int h);
 void keyboard_type(char* buf, size_t n, int key);
 bool keyboard_is_enter(int key); /* the keyboard's Next/Go key */
+bool keyboard_changed(void);     /* did the last key change the keys themselves (shift, symbols)? */
 
 /* screens_reader.c */
 void reader_open(rk_item* it);
@@ -230,7 +237,15 @@ void reader_draw(void);
 void reader_event(const in_event* ev);
 void reader_action(const hit* h, const in_event* ev);
 void reader_relayout(void);
+void reader_refit(bool fonts); /* the same, if the settings or fonts now make a difference to the layout */
 void reader_save(void);
+/* the reading settings, also shown on the Reading page: each row's choices, and picking one */
+extern const char* const READING_LABELS[10];
+int  reading_row(int r, const char* opts[3], int* sel);
+void reading_set(int r, int i);
+void font_sheet_draw(void);
+bool font_pick(const hit* h); /* false: nothing picked */
+void reader_idle(void);
 void reader_reload_highlights(void); /* a background sync may have changed them */
 void contents_draw(void);
 void contents_action(const hit* h);

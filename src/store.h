@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <time.h>
 
 #define RK_MAX_LABELS 16
@@ -60,6 +61,7 @@ typedef struct {
 	char     dir[1024];
 	rk_item* items;
 	size_t   count, cap;
+	size_t   at;            /* where store_find looks first */
 	long     shuffle_seed;
 	int      shuffle_day;   /* days since epoch of the last reshuffle */
 	char*    server_version;
@@ -73,6 +75,9 @@ typedef struct {
 	char     owner_server[512];  /* the server and account this library belongs to, "" = not known yet */
 	char     owner_account[128];
 	char     file[32];      /* metadata file in dir; "" = library.json (a background sync uses its own) */
+	size_t   saved_len;     /* what store_save last wrote, to tell when there's nothing new; 0: not known */
+	uint64_t saved_sum;
+	char     saved_file[32];
 } rk_store;
 
 /* One writer at a time for a library: the app holds this lock while it runs, and rk-cli while it
@@ -83,6 +88,9 @@ void     store_unlock(int lock);
 int      store_open(rk_store* s, const char* dir);
 int      store_open_file(rk_store* s, const char* dir, const char* file); /* -2: file missing */
 int      store_save(rk_store* s);
+bool     store_save_behind(rk_store* s); /* the same without waiting for the disk; false: one is still being written */
+int      store_hl_pending(const rk_store* s); /* articles with highlights not sent yet */
+size_t   store_hl_ids(const rk_store* s, char (**out)[64]); /* articles with a highlights file; free(*out) */
 void     store_close(rk_store* s);
 rk_item* store_find(rk_store* s, const char* id);
 rk_item* store_add(rk_store* s, const char* id);
@@ -91,10 +99,11 @@ bool     store_remove_sent(rk_store* s, const char* id); /* store_remove, unless
 void     store_reset(rk_store* s);                      /* empty the library: it's for another server or account now */
 int      store_unsent(const rk_store* s);               /* articles with changes or highlights not sent yet, and links */
 void     store_delete_files(rk_store* s, rk_item* it);  /* files only */
+void     store_delete_images(rk_store* s, rk_item* it);
 /* The article on screen (NULL: none). A background sync leaves its files be until it's closed. */
 void     store_set_open(rk_store* s, const char* id);
 bool     store_is_open(const rk_store* s, const char* id);
-void     store_sweep_partial(rk_store* s);              /* drop *.part downloads a killed sync left */
+void     store_sweep_partial(rk_store* s);              /* drop *.part downloads a killed sync left, and empty highlights files */
 void     store_article_path(const rk_store* s, const char* id, char* out, size_t n);
 void     store_image_dir(const rk_store* s, const char* id, char* out, size_t n);
 void     store_hl_path(const rk_store* s, const char* id, char* out, size_t n);

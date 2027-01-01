@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -31,27 +32,101 @@ void app_clock(char* out, size_t n)
 	strftime(out, n, "%H:%M", tm);
 }
 
+long app_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+/* ---- what can wait until the page is on the screen ----
+ * Anything that waits for the flash or another process is done once nothing has happened for a
+ * moment, so a page turn never waits for it. */
+#define IDLE_MS 1500
+#define SAVE_MAX_MS 15000 /* someone leafing through still gets their place saved this often */
+
+static long idle_at;     /* when to do it, 0: nothing to do */
+static long unsaved_at;  /* since when the library has changes that aren't saved, 0: none */
+static bool battery_old;
+static bool settings_unsaved;
+static int  tidy_y0, tidy_y1; /* drawn with the quick, rough refresh: done again when it's quiet */
+
+static void idle_soon(void) { idle_at = app_ms() + IDLE_MS; }
+
+void app_save_soon(void)
+{
+	if (!unsaved_at) unsaved_at = app_ms();
+	idle_soon();
+}
+
+static int  battery_level = -1;
+static bool battery_charging;
+
+static void battery_read(void)
+{
+	battery_level    = dev_battery();
+	battery_charging = battery_level >= 0 && dev_charging();
+	battery_old      = false;
+}
+
+static void save_now(void)
+{
+	if (!unsaved_at) return;
+	if (store_save_behind(&A.st)) unsaved_at = 0;
+	else idle_soon(); /* the last one is still being written */
+}
+
+static void idle_run(void)
+{
+	long now = app_ms();
+	if (unsaved_at && now - unsaved_at >= SAVE_MAX_MS) save_now();
+	if (!idle_at || now < idle_at) return;
+	idle_at = 0;
+	bool tidy = tidy_y1 > tidy_y0 && !A.asleep;
+	if (tidy) gfx_refresh_rect(0, tidy_y0, G.W, tidy_y1 - tidy_y0, RF_PARTIAL);
+	tidy_y0 = tidy_y1 = 0;
+	save_now();
+	if (settings_unsaved) app_save_settings_now();
+	if (A.asleep) return;
+	if (battery_old) battery_read();
+	if (A.screen == SCR_READER) reader_idle();
+}
+
 void app_battery(char* out, size_t n)
 {
-	/* lipc calls spawn a process each: refresh at most once a minute, not on every page turn */
+	/* lipc calls spawn a process each: once a minute at most, and after drawing rather than before,
+	 * so what's shown can be a page old. After a sleep it could be far off: then it's read first. */
 	static time_t at;
-	static int    level = -1;
-	static bool   charging;
-	time_t        now = time(NULL);
-	if (!at || now - at >= 60 || A.woke) {
-		level    = dev_battery();
-		charging = level >= 0 && dev_charging();
-		at       = now;
-		A.woke   = false;
+	time_t        now   = time(NULL);
+	if (!at || A.woke) {
+		battery_read();
+		at     = now;
+		A.woke = false;
+	} else if (now - at >= 60) {
+		battery_old = true;
+		at          = now;
 	}
+	int  level    = battery_level;
+	bool charging = battery_charging;
 	if (level < 0) out[0] = '\0';
 	else snprintf(out, n, "%d%%%s", level, charging ? "+" : "");
 }
 
 int app_body_px(void) { return A.cfg.font_size_pt * G.dpi / 72; }
 
+/* The quick refresh only knows black and white, which leaves the edges of letters rough */
+void app_refresh_part(int y, int h)
+{
+	gfx_refresh_rect(0, y, G.W, h, RF_FAST);
+	if (tidy_y1 <= tidy_y0) { tidy_y0 = y; tidy_y1 = y + h; }
+	if (y < tidy_y0) tidy_y0 = y;
+	if (y + h > tidy_y1) tidy_y1 = y + h;
+	idle_soon();
+}
+
 void app_refresh(bool full)
 {
+	tidy_y0 = tidy_y1 = 0;
 	if (full || ++A.partials >= 6) {
 		A.partials = 0;
 		gfx_refresh(RF_FULL);
@@ -70,7 +145,18 @@ void app_status(const char* msg)
 	gfx_refresh_rect(0, y, G.W, h, RF_FAST);
 }
 
-void app_save_settings(void) { settings_save(&A.cfg); }
+/* Every tap on a settings screen changes something: those wait for a quiet moment, too */
+void app_save_settings(void)
+{
+	settings_unsaved = true;
+	idle_soon();
+}
+
+void app_save_settings_now(void)
+{
+	settings_unsaved = false;
+	settings_save(&A.cfg);
+}
 
 /* The Kindle's own reading fonts, loaded where they are (never copied or shipped):
  * regular, italic, bold, bold italic in kindle_fonts_dir */
@@ -154,8 +240,18 @@ static bool own_font_paths(char own[4][1200], const char* const fallback[4])
 
 /* The interface is always DejaVu (it has every symbol the UI draws): Sans if that's the choice,
  * else Serif. Article text uses the chosen font: DejaVu, "My fonts" or one of the Kindle's. */
-static void load_fonts(void)
+static char fonts_loaded[2048]; /* the choice they were loaded for */
+
+void app_fonts_changed(void) { fonts_loaded[0] = '\0'; }
+
+/* Returns false when they're loaded already */
+static bool load_fonts(void)
 {
+	char want[sizeof(fonts_loaded)];
+	snprintf(want, sizeof(want), "%d|%s|%s", (int) A.cfg.font, A.cfg.font == FONT_OWN ? A.cfg.own_font : "",
+	         A.cfg.font == FONT_KINDLE ? A.cfg.kindle_font : "");
+	if (!strcmp(want, fonts_loaded)) return false;
+	snprintf(fonts_loaded, sizeof(fonts_loaded), "%s", want);
 	char        r[4][1200];
 	const char* reg[4];
 	const char* serif[4] = { "DejaVuSerif.ttf", "DejaVuSerif-Italic.ttf", "DejaVuSerif-Bold.ttf", "DejaVuSerif-BoldItalic.ttf" };
@@ -183,6 +279,7 @@ static void load_fonts(void)
 		have = false;
 	}
 	if (!have) gfx_load_body_font(NULL);
+	return true;
 }
 
 /* Portrait, landscape, or (auto) whichever way the accelerometer says the Kindle is held */
@@ -199,8 +296,8 @@ void app_apply_reading_settings(void)
 	apply_orientation();
 	gfx_set_dark(A.cfg.dark);
 	ui_set_scale();
-	load_fonts();
-	if (A.screen == SCR_READER || A.screen == SCR_CONTENTS || A.screen == SCR_END) reader_relayout();
+	bool fonts = load_fonts();
+	if (A.screen == SCR_READER || A.screen == SCR_CONTENTS || A.screen == SCR_END) reader_refit(fonts);
 }
 
 /* ------------------------------------------------------------ sync */
@@ -221,6 +318,7 @@ void app_wifi_done(void)
 	if (A.cfg.wifi_off_after_sync) dev_wifi_off();
 }
 
+/* Doesn't save the library: that's for the caller */
 static void sync_finished(int rc, const sync_result* r)
 {
 	A.sync_note[0] = '\0';
@@ -246,7 +344,6 @@ static void sync_finished(int rc, const sync_result* r)
 		snprintf(A.err_detail, sizeof(A.err_detail), "%s", r->detail);
 		A.err_open = false;
 	}
-	store_save(&A.st);
 }
 
 /* Blocking: only for the push before exit (the app is closing anyway) */
@@ -263,6 +360,7 @@ static void sync_blocking_push(void)
 	A.wifi_ours |= turned_on;
 	app_wifi_done();
 	sync_finished(rc, &r);
+	store_save(&A.st);
 }
 
 /* ---- background sync ----
@@ -342,8 +440,11 @@ static void snap_take(void)
 
 static const snap_item* snap_find(const char* id)
 {
-	for (size_t i = 0; i < nsnap; i++)
-		if (!strcmp(snap[i].id, id)) return &snap[i];
+	static size_t at; /* they're in the library's order, which is how they're asked for */
+	for (size_t k = 0; k < nsnap; k++, at++) {
+		if (at >= nsnap) at = 0;
+		if (!strcmp(snap[at].id, id)) return &snap[at];
+	}
 	return NULL;
 }
 
@@ -458,6 +559,11 @@ static void bg_child(void)
 	signal(SIGTERM, SIG_DFL);
 	signal(SIGINT, SIG_DFL);
 	signal(SIGHUP, SIG_DFL);
+	/* reading comes first: unpacking and downloading (curl inherits this) get what's left over */
+	if (nice(10) == -1) {}
+#ifdef SYS_ioprio_set
+	syscall(SYS_ioprio_set, 1 /* this process */, 0, 2 << 13 | 7 /* best effort, lowest */);
+#endif
 	snprintf(A.st.file, sizeof(A.st.file), "library.sync.json");
 	sync_result r;
 	memset(&r, 0, sizeof(r));
@@ -599,6 +705,8 @@ static void bg_merge_and_finish(void)
 	}
 	snap_free();
 	sync_finished(rc, &r);
+	app_save_soon();
+	save_now();
 	lib_build_visible();
 	if (A.screen != SCR_BROWSE && A.screen != SCR_SERVER) app_wifi_done(); /* those two do it when you leave */
 	/* don't flash the page someone is reading; lists and the library show the new state */
@@ -670,8 +778,11 @@ void app_redraw(bool full)
 	case SCR_LIBRARY: lib_draw(); break;
 	case SCR_LABELS: labels_draw(); break;
 	case SCR_BROWSE: browse_draw(); break;
-	case SCR_SYNC_SETTINGS: ss_draw(); break;
-	case SCR_DEVICE: dv_draw(); break;
+	case SCR_SETTINGS:
+	case SCR_KEEP:
+	case SCR_SYNCING:
+	case SCR_READING:
+	case SCR_DEVICE: settings_draw(); break;
 	case SCR_SERVER: server_draw(); break;
 	case SCR_READER: reader_draw(); break;
 	case SCR_CONTENTS: contents_draw(); break;
@@ -680,6 +791,7 @@ void app_redraw(bool full)
 	}
 	if (A.ov == OV_LABEL_PICK) label_pick_draw();
 	app_refresh(full);
+	idle_soon();
 }
 
 static void dispatch_tap(const in_event* ev)
@@ -696,11 +808,11 @@ static void dispatch_tap(const in_event* ev)
 	case SCR_LIBRARY: lib_action(h, ev); break;
 	case SCR_LABELS: if (h) labels_action(h); break;
 	case SCR_BROWSE: if (h) browse_action(h); break;
-	case SCR_SYNC_SETTINGS:
-		if (h) ss_action(h);
-		else if (A.ov == OV_COLLECTION) { A.ov = OV_NONE; app_redraw(false); }
-		break;
-	case SCR_DEVICE: if (h) dv_action(h); break;
+	case SCR_SETTINGS:
+	case SCR_KEEP:
+	case SCR_SYNCING:
+	case SCR_READING:
+	case SCR_DEVICE: settings_action(h); break;
 	case SCR_SERVER: if (h) server_action(h); break;
 	case SCR_READER: reader_action(h, ev); break;
 	case SCR_CONTENTS: if (h) contents_action(h); break;
@@ -750,11 +862,13 @@ static void handle(const in_event* ev)
 	case IN_KEY_BACK: page_event(-1); break;
 	case IN_SLEEP:
 		if (A.screen == SCR_READER) reader_save();
-		store_save(&A.st);
 		ui_reset_hits();
 		gfx_clear();
 		sleep_draw();
 		gfx_refresh(RF_FULL);
+		store_save(&A.st); /* for certain, before it's suspended */
+		unsaved_at = 0;
+		if (settings_unsaved) app_save_settings_now();
 		A.asleep = true;
 		break;
 	case IN_WAKE:
@@ -857,14 +971,21 @@ int main(int argc, char** argv)
 
 	dev_poke_idle(true);
 	while (A.running && !g_quit) {
-		int      timeout = A.screen == SCR_SERVER ? 1000 : -1;
-		in_event ev      = input_wait(timeout);
+		int timeout = A.screen == SCR_SERVER ? 1000 : -1;
+		if (idle_at) {
+			long left = idle_at - app_ms();
+			if (left < 0) left = 0;
+			if (timeout < 0 || left < timeout) timeout = (int) left;
+		}
+		in_event ev = input_wait(timeout);
+		handle(&ev);
 		if (ev.kind >= IN_TAP && ev.kind <= IN_KEY_BACK) dev_poke_idle(false);
 		else if (ev.kind == IN_WAKE) dev_poke_idle(true);
-		handle(&ev);
+		idle_run();
 	}
 
 	A.asleep = false;
+	if (settings_unsaved) app_save_settings_now();
 	if (g_quit && bg_pid > 0) kill(bg_pid, SIGTERM); /* killed: don't hang around */
 	bg_wait();
 	if (A.screen == SCR_READER) reader_save();
