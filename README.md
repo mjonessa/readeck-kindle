@@ -81,9 +81,14 @@ Tested on a Kindle Oasis 3 (2019) on FW 5.17.1. Other Kindles on FW 5.16.3+ shou
   - sign in by approving the Kindle in Readeck, by scanning a QR code or entering a short code on your phone (Readeck 0.21+);
   - or use an API token;
   - or fill in both from your phone at `http://<kindle-ip>:8080` while the Server screen is open (it asks for the 4-digit code shown on the Kindle).
-- **Device settings**:
-  - server status;
-  - storage (text vs images), with clear images / clear all;
+- **Settings** is a menu that shows what's set now, with a page for each subject:
+  - **Articles to keep**: where articles are chosen from, how many, and whether images come along, with a count of what that keeps;
+  - **Syncing**: on open, on exit, while the Kindle sleeps, and Wi-Fi;
+  - **Reading**: text, page and what happens at the end of an article (the text and page settings are also under **Aa Text** in an article);
+  - **This Kindle**: storage, where Exit goes, updates and the log;
+  - **Server**: what you're signed in to, signing out, or changing it.
+- A few of those in more detail:
+  - storage shows text vs images, with clear images / clear all (each asks for a second tap);
   - background sync while the Kindle sleeps (experimental). The Kindle is kept awake until the sync is done, and a sync that fails is tried again after 10, 30 and 60 minutes. Switching it on also starts the helper whenever the Kindle boots (an upstart job, `/etc/upstart/readeck-sync.conf`); switching it Off removes that job;
   - Wi-Fi off after a sync, or after leaving Browse, if Readeck was what turned it on;
   - where Exit takes you;
@@ -102,7 +107,7 @@ You need a jailbroken Kindle on FW 5.16.3+ with KUAL (see [Kindle Modding](https
 3. KUAL → Readeck → **Open Readeck**. The first launch opens the Server screen.
 4. Optional: KUAL → Readeck → **Add to library** puts a "Readeck" item in the Kindle library, so you can open the app without going through KUAL. It's a scriptlet (`documents/Readeck.sh`), so it needs the jailbreak hotfix's scriptlet support. **Remove from library** takes it away again.
 
-To update later: **Settings → Device → Check for update**, then **Relaunch**. (Coming from v0.4.4 or older, which have no Relaunch button, Exit and reopen once instead.)
+To update later: **Settings → This Kindle → Check for update**, then **Relaunch**. (Coming from v0.4.4 or older, which have no Relaunch button, Exit and reopen once instead.)
 
 `config.ini` is optional: see `config.ini.example`. Settings changed in the app are kept in `data/settings.json` and win over `config.ini`. The token lives in `data/token` (mode 0600). Your library is `data/library.json`; each save keeps the previous copy as `library.json.bak`.
 
@@ -128,13 +133,13 @@ You need [koxtoolchain](https://github.com/koreader/koxtoolchain)'s `kindlehf` t
 make dist      # fetches FBInk, cross-compiles, writes dist/readeck-kindle.zip
 make test      # sync scenarios against tools/mock_readeck.py (ASan/UBSan), plus the updater and boot-job scripts
 make real-test # the main sync scenarios against a real Readeck in Docker (READECK_IMAGE=... for another version)
-make ui-test   # Linux only: runs the real app on a fake Oasis framebuffer (LD_PRELOAD shim), scripted taps,
+make ui-test   # Linux only: checks our text against FBInk's, then runs the real app on a fake Oasis framebuffer (LD_PRELOAD shim), scripted taps,
                # checks highlights/sign-in/phone setup end to end, screenshots in build/shots/
 make host      # desktop build of everything
 ```
 
 `.github/workflows/build.yml` runs the tests and builds the zip on GitHub Actions. It also runs `make real-test` against the latest Readeck image on every push and weekly, so a Readeck release that changes the API shows up before it reaches a Kindle.
-Pushing a `v*` tag (e.g. `git tag v0.4.6 && git push origin v0.4.6`) also publishes a GitHub release with the zip and its `readeck-kindle.sha256`, which **Device settings → Check for update** installs. (The checksum file's name mustn't contain ".zip": v0.5.0 and older take any asset with ".zip" in its name for the zip.) Release builds get their version from the tag (`RK_VERSION`); other builds report "dev".
+Pushing a `v*` tag (e.g. `git tag v0.4.6 && git push origin v0.4.6`) also publishes a GitHub release with the zip and its `readeck-kindle.sha256`, which **Settings → This Kindle → Check for update** installs. (The checksum file's name mustn't contain ".zip": v0.5.0 and older take any asset with ".zip" in its name for the zip.) Release builds get their version from the tag (`RK_VERSION`); other builds report "dev".
 
 ### How the host tests work
 
@@ -153,7 +158,7 @@ src/store.*       library + highlights        src/device.*      lipc: Wi-Fi, bat
 src/sync.*        push / pull / rule / fetch  src/setupd.*      phone setup web page
 src/html.*        HTML -> styled blocks       src/ui.*          widgets, hit boxes, QR codes
 src/config.*      config.ini + settings.json  src/screens_*.c   every screen; src/main.c event loop
-src/sha256.*      update checksums
+src/sha256.*      update checksums             src/glyph.*       fast text: keeps letter shapes
 kual/readeck/     KUAL extension: launcher, background-sync helper and boot job, updater/undo, fonts, config example
 tools/            CLI, mock Readeck, fake framebuffer, tests (mock, real Readeck, UI)
 ```
@@ -196,7 +201,7 @@ If something misbehaves, check `/tmp/readeck-kindle.log` (or KUAL → Readeck �
 
 ## Troubleshooting
 
-- **"unsent changes in N articles for …"**: Readeck now points at another server or account, for example after editing `config.ini`, and won't sync until you choose. Go back to the old server to send the changes, or sign in to the new one under Settings → Device → Server and confirm the switch.
+- **"unsent changes in N articles for …"**: Readeck now points at another server or account, for example after editing `config.ini`, and won't sync until you choose. Go back to the old server to send the changes, or sign in to the new one under Settings → Server → **Change server or sign in again** and confirm the switch.
 - **"N not downloaded" in the library, every sync**: Readeck or a proxy in front of it refused those articles; the log shows each one with its HTTP code. An instant `HTTP 502` from nginx on long, link-heavy articles is usually nginx's response header buffer being too small for Readeck's headers (nginx logs "upstream sent too big header"). Raising it in the Readeck `location` block fixes it:
   ```nginx
   proxy_buffer_size 32k;

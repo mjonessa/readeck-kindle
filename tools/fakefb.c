@@ -91,6 +91,12 @@ int ioctl(int fd, unsigned long req, ...)
 		f->type = FB_TYPE_PACKED_PIXELS; f->visual = FB_VISUAL_STATIC_PSEUDOCOLOR;
 		return 0;
 	}
+	/* RK_FB_LOG: a line for each refresh. Every kernel's request starts with the area: top, left, width, height */
+	if (((req >> 8) & 0xFF) == 'F' && (req & 0xFF) == 0x2E && getenv("RK_FB_LOG")) {
+		const unsigned* r = arg;
+		FILE* f = fopen(getenv("RK_FB_LOG"), "a");
+		if (f) { fprintf(f, "%u %u %u %u wfm=%u mode=%u\n", r[1], r[0], r[2], r[3], r[4], r[5]); fclose(f); }
+	}
 	return 0; /* refreshes, waits, rotation puts: pretend success */
 }
 

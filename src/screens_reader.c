@@ -112,11 +112,8 @@ static int margin_px(void)
 
 static int footer_h(void) { return S(40); }
 
-void reader_relayout(void)
+static ts_params page_params(void)
 {
-	if (!A.d.n) return;
-	double frac = A.L.npages ? ts_page_fraction(&A.d, &A.L, A.page) : (A.item ? A.item->pos : 0);
-	ts_free(&A.L);
 	int       m = margin_px();
 	ts_params p = { 0 };
 	p.x         = m;
@@ -130,9 +127,27 @@ void reader_relayout(void)
 	p.justify   = A.cfg.justify;
 	p.images    = A.cfg.show_images;
 	p.img_dir   = A.img_dir;
+	return p;
+}
+
+void reader_relayout(void)
+{
+	if (!A.d.n) return;
+	double frac = A.L.npages ? ts_page_fraction(&A.d, &A.L, A.page) : (A.item ? A.item->pos : 0);
+	ts_free(&A.L);
+	ts_params p = page_params();
 	ts_layout_doc(&A.d, &p, &A.L);
 	A.page = ts_page_for_fraction(&A.d, &A.L, frac);
 	resolve_all();
+}
+
+/* After a change of settings: dark pages or other page buttons don't move a word */
+void reader_refit(bool fonts)
+{
+	ts_params p = page_params(), was = A.L.p;
+	if (fonts || !A.L.npages || p.x != was.x || p.y != was.y || p.w != was.w || p.h != was.h || p.cols != was.cols || p.gap != was.gap ||
+	    p.body_px != was.body_px || p.spacing != was.spacing || p.justify != was.justify || p.images != was.images)
+		reader_relayout();
 }
 
 /* Take over highlights fresh from disk. The one being edited is found again by its key. */
@@ -233,7 +248,13 @@ void reader_save(void)
 	rk_item* it = cur();
 	if (!it || !A.L.npages) return;
 	store_set_progress(&A.st, it, ts_page_fraction(&A.d, &A.L, A.page), progress_pct());
-	store_save(&A.st);
+	app_save_soon();
+}
+
+/* Nothing's happening: get the pictures on the next page ready */
+void reader_idle(void)
+{
+	if (A.ov == OV_NONE && !A.selecting) ts_preload_page(&A.d, &A.L, A.page + 1);
 }
 
 void reader_close(void)
@@ -310,20 +331,14 @@ static void draw_menu(void)
 	gfx_text(G.W - S(120), sy - S(8), S(100), pg, 0, S(14), AL_RIGHT);
 }
 
-static const char* const TX_LABELS[] = { "Font", "Text size", "Line spacing", "Margins", "Alignment", "Theme", "Orientation",
+const char* const READING_LABELS[10] = { "Font", "Text size", "Line spacing", "Margins", "Alignment", "Theme", "Orientation",
 	                                     "Landscape", "Page buttons", "Images" };
 
-static void draw_text_sheet(void)
+/* A row's choices; returns how many. sel: which one is on, -1 for the size (its value is the one in the middle) */
+int reading_row(int r, const char* out[3], int* picked)
 {
-	int rows = 10, rh = S(52), h = S(64) + rows * rh + S(10), y = G.H - h;
-	if (y < S(60)) { rh = (G.H - S(140)) / rows; h = S(64) + rows * rh + S(10); y = G.H - h; }
-	gfx_fill(0, y, G.W, h, 0xFF);
-	gfx_fill(0, y, G.W, S(2), 0x00);
-	gfx_text(S(20), y + S(18), G.W / 2, "Reading settings", TX_BOLD, S(17), AL_LEFT);
-	ui_button(G.W - S(100), y + S(10), S(80), S(44), "Done", BTN_THIN, S(15), A_TX_DONE, 0);
-	char size[16];
+	static char size[16], more[96];
 	snprintf(size, sizeof(size), "%d pt", A.cfg.font_size_pt);
-	char more[96];
 	if (A.cfg.font == FONT_KINDLE) snprintf(more, sizeof(more), "%s \xE2\x96\xBE", A.cfg.kindle_font);
 	else if (A.cfg.font == FONT_OWN) snprintf(more, sizeof(more), "My fonts \xE2\x96\xBE");
 	else snprintf(more, sizeof(more), "More \xE2\x96\xBE");
@@ -333,23 +348,37 @@ static void draw_text_sheet(void)
 		{ "Portrait", "Landscape", "Auto" },      { "1 column", "2 columns", NULL },   { "Top = back", "Top = forward", NULL },
 		{ "Show", "Hide", NULL },
 	};
-	int sel[10] = { A.cfg.font == FONT_SERIF ? 0 : A.cfg.font == FONT_SANS ? 1 : 2, -1, (int) A.cfg.spacing, (int) A.cfg.margins, A.cfg.justify, A.cfg.dark,
+	const int sel[10] = { A.cfg.font == FONT_SERIF ? 0 : A.cfg.font == FONT_SANS ? 1 : 2, -1, (int) A.cfg.spacing, (int) A.cfg.margins, A.cfg.justify, A.cfg.dark,
 		            (int) A.cfg.orient, A.cfg.landscape_cols == 2, A.cfg.swap_page_keys, !A.cfg.show_images };
+	for (int i = 0; i < 3; i++) out[i] = opts[r][i];
+	*picked = sel[r];
+	return out[2] ? 3 : 2;
+}
+
+static void draw_text_sheet(void)
+{
+	int rows = 10, rh = S(52), h = S(64) + rows * rh + S(10), y = G.H - h;
+	if (y < S(60)) { rh = (G.H - S(140)) / rows; h = S(64) + rows * rh + S(10); y = G.H - h; }
+	gfx_fill(0, y, G.W, h, 0xFF);
+	gfx_fill(0, y, G.W, S(2), 0x00);
+	gfx_text(S(20), y + S(18), G.W / 2, "Reading settings", TX_BOLD, S(17), AL_LEFT);
+	ui_button(G.W - S(100), y + S(10), S(80), S(44), "Done", BTN_THIN, S(15), A_TX_DONE, 0);
 	int lw = S(130);
 	for (int r = 0; r < rows; r++) {
 		int ry = y + S(64) + r * rh;
-		gfx_text(S(20), ry + (rh - S(6) - S(14)) / 2, lw - S(10), TX_LABELS[r], 0, S(14), AL_LEFT);
-		int n = opts[r][2] ? 3 : 2, x = S(20) + lw, w = G.W - x - S(20), bw = w / n;
+		gfx_text(S(20), ry + (rh - S(6) - S(14)) / 2, lw - S(10), READING_LABELS[r], 0, S(14), AL_LEFT);
+		const char* o[3];
+		int sel, n = reading_row(r, o, &sel), x = S(20) + lw, w = G.W - x - S(20), bw = w / n;
 		for (int i = 0; i < n; i++) {
-			btn_style st = i == sel[r] ? BTN_SELECTED : BTN_THIN;
+			btn_style st = i == sel ? BTN_SELECTED : BTN_THIN;
 			if (r == 1 && i == 1) st = BTN_PLAIN;
-			ui_button(x + i * bw, ry, bw - S(2), rh - S(6), opts[r][i], st, S(14), A_TX_ROW, r * 10 + i);
+			ui_button(x + i * bw, ry, bw - S(2), rh - S(6), o[i], st, S(14), A_TX_ROW, r * 10 + i);
 		}
 	}
 }
 
 /* Font list: DejaVu, the Kindle's own families (loaded from the device, never shipped), My fonts */
-static void draw_font_sheet(void)
+void font_sheet_draw(void)
 {
 	const char* kf[16];
 	int         nk  = app_kindle_fonts(kf, 16);
@@ -561,9 +590,11 @@ static void draw_link_bar(void)
 	ui_button(x + S(14) + bw + S(6), by, bw, S(50), "Cancel", BTN_THIN, S(15), A_LINK_CANCEL, 0);
 }
 
+static int note_top(void) { return G.H - S(250) - S(150); }
+
 static void draw_note_keyboard(void)
 {
-	int kbh = S(250), y = G.H - kbh - S(150);
+	int kbh = S(250), y = note_top();
 	gfx_fill(0, y, G.W, S(150), 0xFF);
 	gfx_fill(0, y, G.W, S(2), 0x00);
 	gfx_text(S(20), y + S(12), G.W / 2, "Note", TX_BOLD, S(16), AL_LEFT);
@@ -589,7 +620,7 @@ void reader_draw(void)
 	switch (A.ov) {
 	case OV_MENU: draw_menu(); break;
 	case OV_TEXT: draw_text_sheet(); break;
-	case OV_FONT: draw_font_sheet(); break;
+	case OV_FONT: font_sheet_draw(); break;
 	case OV_LIGHT: draw_light_sheet(); break;
 	case OV_SELECT: draw_select_bar(); break;
 	case OV_LINK: draw_link_bar(); break;
@@ -632,7 +663,7 @@ void finish_article(finish_action how, bool go_next)
 			if (how == FINISH_ARCHIVE) store_mark_archive(&A.st, it);
 			else it->pinned = true; /* or the Unread rule takes it off at the next sync */
 		}
-		store_save(&A.st);
+		app_save_soon();
 	}
 	rk_item* n = go_next ? lib_next_unread(A.rid) : NULL;
 	char     nid[64] = "";
@@ -753,14 +784,17 @@ void reader_event(const in_event* ev)
 		reader_draw();
 		gfx_refresh(RF_FAST);
 		break;
-	case IN_DRAG:
+	case IN_DRAG: {
 		if (!A.selecting) break;
+		uint32_t b0 = A.sel_b0, o0 = A.sel_o0, b1 = A.sel_b1, o1 = A.sel_o1;
 		word_at(ev->x, ev->y, false);
+		if (b0 == A.sel_b0 && o0 == A.sel_o0 && b1 == A.sel_b1 && o1 == A.sel_o1) break; /* still the same word */
 		ui_reset_hits();
 		gfx_clear();
 		reader_draw();
 		gfx_refresh(RF_FAST);
 		break;
+	}
 	case IN_HOLD_END:
 		if (!A.selecting) break;
 		A.selecting = false;
@@ -783,7 +817,7 @@ void reader_event(const in_event* ev)
 	}
 }
 
-static void text_row(int r, int i)
+void reading_set(int r, int i)
 {
 	switch (r) {
 	case 0:
@@ -804,8 +838,26 @@ static void text_row(int r, int i)
 	case 9: A.cfg.show_images = i == 0; break;
 	}
 	app_save_settings();
-	app_status("Laying out pages\xE2\x80\xA6");
+	if (r != 5 && r != 8 && A.screen == SCR_READER) app_status("Laying out pages\xE2\x80\xA6");
 	app_apply_reading_settings();
+}
+
+bool font_pick(const hit* h)
+{
+	if (!h || h->action != A_FONT_PICK) return false;
+	if (h->arg >= 10) {
+		const char* kf[16];
+		int         nk = app_kindle_fonts(kf, 16);
+		if (h->arg - 10 < nk) {
+			A.cfg.font = FONT_KINDLE;
+			snprintf(A.cfg.kindle_font, sizeof(A.cfg.kindle_font), "%s", kf[h->arg - 10]);
+		}
+	} else A.cfg.font = (font_family) h->arg;
+	app_save_settings();
+	if (A.screen == SCR_READER) app_status("Laying out pages\xE2\x80\xA6");
+	app_fonts_changed(); /* "My fonts" may have other files by now */
+	app_apply_reading_settings();
+	return true;
 }
 
 void reader_action(const hit* h, const in_event* ev)
@@ -837,28 +889,13 @@ void reader_action(const hit* h, const in_event* ev)
 		return;
 	}
 	if (A.ov == OV_FONT) {
-		if (h && h->action == A_FONT_PICK) {
-			if (h->arg >= 10) {
-				const char* kf[16];
-				int         nk = app_kindle_fonts(kf, 16);
-				if (h->arg - 10 < nk) {
-					A.cfg.font = FONT_KINDLE;
-					snprintf(A.cfg.kindle_font, sizeof(A.cfg.kindle_font), "%s", kf[h->arg - 10]);
-				}
-			} else A.cfg.font = (font_family) h->arg;
-			app_save_settings();
-			app_status("Laying out pages\xE2\x80\xA6");
-			app_apply_reading_settings();
-			A.ov = OV_TEXT;
-			app_redraw(true);
-			return;
-		}
+		if (font_pick(h)) { A.ov = OV_TEXT; app_redraw(true); return; }
 		A.ov = h && h->action == A_FONT_BACK ? OV_TEXT : OV_NONE;
 		app_redraw(true);
 		return;
 	}
 	if (A.ov == OV_TEXT) {
-		if (h && h->action == A_TX_ROW) { text_row(h->arg / 10, h->arg % 10); app_redraw(true); return; }
+		if (h && h->action == A_TX_ROW) { reading_set(h->arg / 10, h->arg % 10); app_redraw(true); return; }
 		if (!h || h->action == A_TX_DONE) { A.ov = OV_NONE; app_redraw(true); }
 		return;
 	}
@@ -948,9 +985,8 @@ void reader_action(const hit* h, const in_event* ev)
 		if (h && h->action == A_SV_KEY) {
 			keyboard_type(A.note, sizeof(A.note), h->arg);
 			ui_reset_hits();
-			gfx_clear();
-			reader_draw();
-			gfx_refresh(RF_FAST);
+			draw_note_keyboard();
+			gfx_refresh_rect(0, note_top(), G.W, G.H - note_top(), RF_FAST);
 			return;
 		}
 		if (h && h->action == A_SEL_SAVE) {
@@ -1123,7 +1159,7 @@ void contents_action(const hit* h)
 		int go = ask_action(h);
 		if (go > 0 && A.input_for == INPUT_NOTE) {
 			rk_item* it = cur();
-			if (it) { store_set_note(&A.st, it, A.note); store_save(&A.st); }
+			if (it) { store_set_note(&A.st, it, A.note); app_save_soon(); }
 		} else if (go > 0) {
 			snprintf(A.find, sizeof(A.find), "%.199s", A.input);
 			nFH             = -1;
@@ -1217,7 +1253,7 @@ void end_action(const hit* h)
 	case A_END_READ: finish_article(FINISH_READ, false); return;
 	case A_END_LEAVE: finish_article(FINISH_NONE, false); return;
 	case A_END_FAV:
-		if (it) { store_set_favourite(&A.st, it, !item_is_favourite(it)); store_save(&A.st); }
+		if (it) { store_set_favourite(&A.st, it, !item_is_favourite(it)); app_save_soon(); }
 		app_redraw(false);
 		return;
 	case A_END_BACK: A.screen = SCR_READER; app_redraw(true); return;

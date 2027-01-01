@@ -267,19 +267,34 @@ static void segment_block(const block* b, const bstyle* st, int px, segs* out)
 	}
 }
 
+/* Where the character after the one at i starts */
+static uint32_t next_char(const block* b, uint32_t i, uint32_t end)
+{
+	do i++;
+	while (i < end && (b->text[i] & 0xC0) == 0x80);
+	return i < end ? i : end;
+}
+
 /* Break an over-long segment into chunks that fit `w` */
 static void split_long(const block* b, const seg* s, uint8_t flags, int px, int w, segs* out)
 {
 	uint32_t off = s->off, end = s->off + s->len;
 	bool     sp  = s->space_before;
 	while (off < end) {
-		uint32_t lo = off + 1, hi = end, best = off + 1;
-		while ((b->text[best] & 0xC0) == 0x80 && best < end) best++;
-		while (lo <= hi) {
-			uint32_t mid = (lo + hi) / 2;
-			while (mid < end && (b->text[mid] & 0xC0) == 0x80) mid++;
-			if (measure_slice(b, off, mid - off, flags, px) <= w) { best = mid; lo = mid + 1; }
-			else { if (mid == 0) break; hi = mid - 1; }
+		/* It fits up to best (or that's one character, which has to go somewhere), but not up to past.
+		 * Both are where a character starts, or the end, and so is every place tried in between. */
+		uint32_t best = next_char(b, off, end), past = end + 1;
+		for (uint32_t step = 32; best < end; step *= 2) { /* most of a long word is far beyond the line */
+			uint32_t at = end - best > step ? next_char(b, best + step - 1, end) : end;
+			if (measure_slice(b, off, at - off, flags, px) > w) { past = at; break; }
+			best = at;
+		}
+		while (past <= end) {
+			uint32_t mid = best + (past - best) / 2, at = mid > best ? next_char(b, mid - 1, end) : past;
+			if (at >= past) at = next_char(b, best, end);
+			if (at >= past) break; /* next to each other */
+			if (measure_slice(b, off, at - off, flags, px) <= w) best = at;
+			else past = at;
 		}
 		seg c = { off, best - off, s->flags, measure_slice(b, off, best - off, flags, px), best == end && s->word_end, sp };
 		seg_push(out, c);
@@ -675,6 +690,26 @@ static void draw_slice(const doc* d, const box* first, const box* last)
 	if (t != stackbuf) free(t);
 }
 
+static void image_path(const doc* d, const ts_layout* l, const box* bx, char* path, size_t n)
+{
+	char name[64];
+	html_image_name(d->v[bx->block].src, name, sizeof(name));
+	snprintf(path, n, "%s/%s", l->p.img_dir, name);
+}
+
+void ts_preload_page(const doc* d, const ts_layout* l, size_t page)
+{
+	if (page >= l->npages) return;
+	size_t z = page + 1 < l->npages ? l->page_start[page + 1] : l->nboxes;
+	for (size_t i = l->page_start[page]; i < z; i++) {
+		const box* bx = &l->boxes[i];
+		char       path[1300];
+		if (bx->kind != BX_IMAGE) continue;
+		image_path(d, l, bx, path, sizeof(path));
+		gfx_image_preload(path, bx->w, bx->h);
+	}
+}
+
 void ts_draw_page(const doc* d, const ts_layout* l, size_t page, ts_hl_cb hl, void* u, uint32_t sb0, uint32_t so0,
                   uint32_t sb1, uint32_t so1)
 {
@@ -720,10 +755,8 @@ void ts_draw_page(const doc* d, const ts_layout* l, size_t page, ts_hl_cb hl, vo
 		if (bx->kind == BX_HR) { gfx_fill(bx->x, bx->y, bx->w, bx->h, 0x77); i++; continue; }
 		if (bx->kind == BX_BAR) { gfx_fill(bx->x, bx->y, bx->w, bx->h, 0x88); i++; continue; }
 		if (bx->kind == BX_IMAGE) {
-			const block* b = &d->v[bx->block];
-			char         name[64], path[1300];
-			html_image_name(b->src, name, sizeof(name));
-			snprintf(path, sizeof(path), "%s/%s", l->p.img_dir, name);
+			char path[1300];
+			image_path(d, l, bx, path, sizeof(path));
 			gfx_image(path, bx->x, bx->y, bx->w, bx->h);
 			i++;
 			continue;

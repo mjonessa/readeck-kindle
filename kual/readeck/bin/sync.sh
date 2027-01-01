@@ -16,7 +16,7 @@ LOG=/tmp/readeck-kindle-sync.log
 		sleep 2
 	fi
 	RK_QUIET=1 "$BASE/bin/rk-cli" "$BASE" sync >"$LOG" 2>&1
-	# off again if we turned it on, unless Device settings say to leave it
+	# off again if we turned it on, unless the settings say to leave it
 	if [ -n "$ON" ] && ! grep -q '"wifi_off_after_sync":false' "$BASE/data/settings.json" 2>/dev/null; then
 		lipc-set-prop com.lab126.cmd wirelessEnable 0 2>/dev/null
 	fi

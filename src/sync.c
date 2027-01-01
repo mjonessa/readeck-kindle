@@ -288,11 +288,16 @@ static int push(ctx* c)
 	int       total = 0, done = 0;
 	for (size_t i = 0; i < st->count; i++)
 		if (item_pending(&st->items[i])) total++;
+	char(*ids)[64];
+	size_t nids = store_hl_ids(st, &ids);
+	for (size_t i = 0; i < nids && !rc; i++) {
+		rk_item* it = store_find(st, ids[i]);
+		if (it) rc = push_highlights(c, it);
+	}
+	free(ids);
+	if (rc) return rc;
 	for (size_t i = 0; i < st->count;) {
 		rk_item* it = &st->items[i];
-		if (it->downloaded || hl_any_pending(st, it->id)) {
-			if (push_highlights(c, it)) return -1;
-		}
 		if (!item_pending(it)) { i++; continue; }
 		status(c, "Sending your changes", done++, total);
 		char id[64];
@@ -339,6 +344,7 @@ static int push(ctx* c)
 typedef struct {
 	char** ids;
 	size_t n, cap;
+	size_t at; /* where ids_has looks first */
 } idlist;
 
 static void ids_add(idlist* l, const char* id)
@@ -351,10 +357,14 @@ static void ids_add(idlist* l, const char* id)
 	l->ids[l->n++] = strdup(id);
 }
 
-static bool ids_has(const idlist* l, const char* id)
+static bool ids_has(idlist* l, const char* id)
 {
-	for (size_t i = 0; i < l->n; i++)
-		if (!strcmp(l->ids[i], id)) return true;
+	for (size_t k = 0, i = l->at; k < l->n; k++, i++) { /* asked for in much the same order, usually */
+		if (i >= l->n) i = 0;
+		if (strcmp(l->ids[i], id)) continue;
+		l->at = i + 1;
+		return true;
+	}
 	return false;
 }
 
@@ -608,7 +618,7 @@ static int collect(ctx* c)
 		int code = c->api.last.status;
 		if (!code) return -1;
 		if (auth_failed(c, code)) return -2;
-		fail(c, code == 404 ? "The collection \xE2\x80\x9C%s\xE2\x80\x9D no longer exists in Readeck. Pick another in Sync settings."
+		fail(c, code == 404 ? "The collection \xE2\x80\x9C%s\xE2\x80\x9D no longer exists in Readeck. Pick another in Settings."
 		                    : "Couldn't read the collection \xE2\x80\x9C%s\xE2\x80\x9D.",
 		     c->cfg->rule_collection_name);
 		slog(c, "collection %s: HTTP %d", c->cfg->rule_collection, code);
@@ -875,10 +885,10 @@ static int got_article(ctx* c, rk_item* it, bool refresh, bool ask)
 	if (refresh || !c->cfg->download_images) it->image_tries = 0;
 	it->images_done = false;
 	it->hl_stale    = true;
-	if (c->cfg->download_images || it->picture[0]) rc = fetch_images(c, it, refresh);
+	if (c->cfg->download_images || it->picture[0]) rc = fetch_images(c, it, refresh); /* measures it, too */
+	else store_measure(c->st, it);
 	if (!rc && ask) rc = merge_remote_highlights(c, it);
 	else if (!rc) merge_highlights(c, it, NULL);
-	store_measure(c->st, it);
 	c->res->downloaded++;
 	return rc;
 }

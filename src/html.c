@@ -46,18 +46,28 @@ void doc_free(doc* d)
 	memset(d, 0, sizeof(*d));
 }
 
+/* The run that off is in: they're in order, and a paragraph full of links has hundreds */
+static const run* run_at(const block* b, size_t off)
+{
+	size_t lo = 0, hi = b->nruns;
+	while (lo < hi) {
+		size_t mid = (lo + hi) / 2;
+		if (off >= b->runs[mid].end) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo < b->nruns && off >= b->runs[lo].start ? &b->runs[lo] : NULL;
+}
+
 uint8_t block_flags_at(const block* b, size_t off)
 {
-	for (size_t i = 0; i < b->nruns; i++)
-		if (off >= b->runs[i].start && off < b->runs[i].end) return b->runs[i].flags;
-	return 0;
+	const run* r = run_at(b, off);
+	return r ? r->flags : 0;
 }
 
 uint32_t block_link_at(const block* b, size_t off)
 {
-	for (size_t i = 0; i < b->nruns; i++)
-		if (off >= b->runs[i].start && off < b->runs[i].end) return b->runs[i].link;
-	return 0;
+	const run* r = run_at(b, off);
+	return r ? r->link : 0;
 }
 
 /* ---- entities ---- */
@@ -226,15 +236,21 @@ static void note_path(hp* s)
 	s->have_path    = true;
 }
 
-static void push_byte(hp* s, char c, uint8_t flags, uint32_t raw)
+static void reserve(hp* s, size_t n)
 {
-	if (s->cur.len + 1 >= s->cap) {
-		s->cap = s->cap ? s->cap * 2 : 256;
+	if (s->cur.len + n >= s->cap) {
+		if (!s->cap) s->cap = 256;
+		while (s->cur.len + n >= s->cap) s->cap *= 2;
 		s->fl  = realloc(s->fl, s->cap);
 		s->rw  = realloc(s->rw, s->cap * sizeof(uint32_t));
 		s->ln  = realloc(s->ln, s->cap * sizeof(uint32_t));
 		if (!s->fl || !s->rw || !s->ln) abort();
 	}
+}
+
+static void push_byte(hp* s, char c, uint8_t flags, uint32_t raw)
+{
+	reserve(s, 1);
 	s->ln[s->cur.len] = flags & S_LINK ? s->link_id : 0;
 	s->fl[s->cur.len] = flags;
 	s->rw[s->cur.len] = raw;
@@ -332,6 +348,27 @@ static void text_char(hp* s, char c)
 	push_byte(s, c, f, raw_here);
 }
 
+/* n characters of a word: ASCII, no spaces. Most of an article is this, so it goes in one go. */
+static void text_word(hp* s, const char* t, size_t n)
+{
+	if (s->skip) { s->raw += (uint32_t) n; return; }
+	if (s->math || s->pre) {
+		while (n--) text_char(s, *t++);
+		return;
+	}
+	text_char(s, *t++); /* sees to what comes before a word */
+	if (!--n) return;
+	uint8_t  f  = s->fl[s->cur.len - 1];
+	uint32_t ln = s->ln[s->cur.len - 1];
+	reserve(s, n);
+	memset(s->fl + s->cur.len, f, n);
+	for (size_t i = 0; i < n; i++) {
+		s->ln[s->cur.len + i] = ln;
+		s->rw[s->cur.len + i] = s->raw++;
+	}
+	sb_putn(&s->cur, t, n);
+}
+
 static void text_str(hp* s, const char* t)
 {
 	while (*t) text_char(s, *t++);
@@ -354,10 +391,11 @@ static void put_marker(hp* s)
 	synth(s, m);
 }
 
+/* Tag names are in lower case by the time they get here: tokenize() does that */
 static bool is_tag(const char* name, const char* const* list)
 {
 	for (; *list; list++)
-		if (!strcasecmp(name, *list)) return true;
+		if (*name == **list && !strcmp(name, *list)) return true;
 	return false;
 }
 
@@ -430,7 +468,6 @@ static void dom_open(hp* s, const char* name)
 	frame* f      = &s->st[s->depth++];
 	memset(f, 0, sizeof(*f));
 	snprintf(f->tag, sizeof(f->tag), "%s", name);
-	lower(f->tag);
 	f->blockish  = is_tag(f->tag, ANCHOR_TAGS);
 	f->raw_start = s->raw;
 	int idx      = 1;
@@ -454,11 +491,8 @@ static void dom_open(hp* s, const char* name)
 static void dom_close(hp* s, const char* name)
 {
 	if (s->over) { s->over--; return; }
-	char t[16];
-	snprintf(t, sizeof(t), "%s", name);
-	lower(t);
 	for (int i = s->depth - 1; i >= 0; i--) {
-		if (!strcmp(s->st[i].tag, t)) {
+		if (!strcmp(s->st[i].tag, name)) {
 			s->depth = i;
 			return;
 		}
@@ -467,12 +501,12 @@ static void dom_close(hp* s, const char* name)
 
 static bool is_heading(const char* n)
 {
-	return (n[0] == 'h' || n[0] == 'H') && n[1] >= '1' && n[1] <= '6' && !n[2];
+	return n[0] == 'h' && n[1] >= '1' && n[1] <= '6' && !n[2];
 }
 
 static bool is_any(const char* n, const char* a, const char* b, const char* c)
 {
-	return !strcasecmp(n, a) || (b && !strcasecmp(n, b)) || (c && !strcasecmp(n, c));
+	return !strcmp(n, a) || (b && !strcmp(n, b)) || (c && !strcmp(n, c));
 }
 
 /* ---- tables ---- */
@@ -732,7 +766,6 @@ static void math_open(hp* s, const char* name, const char* attrs, size_t alen, b
 	}
 	memset(f, 0, sizeof(*f));
 	snprintf(f->tag, sizeof(f->tag), "%s", name);
-	lower(f->tag);
 	f->start = s->cur.len;
 	if (p && !strcmp(p->tag, "mtable") && p->kids) {
 		if (s->math_block && s->mdepth <= 4 && !ends_with(s, s->math_start, "([{|")) splice(s, s->cur.len, 0, "\n", 0);
@@ -756,11 +789,8 @@ static void math_close(hp* s, const char* name)
 {
 	if (s->skip) { s->skip--; return; }
 	if (s->mover) { s->mover--; return; }
-	char t[16];
-	snprintf(t, sizeof(t), "%s", name);
-	lower(t);
 	int i = s->mdepth - 1;
-	while (i >= 0 && strcmp(s->mf[i].tag, t)) i--;
+	while (i >= 0 && strcmp(s->mf[i].tag, name)) i--;
 	if (i < 0) return;
 	while (s->mdepth > i) {
 		mframe* f = &s->mf[s->mdepth - 1];
@@ -820,7 +850,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 		return;
 	}
 	if (s->skip) return;
-	if (!strcasecmp(name, "math")) {
+	if (!strcmp(name, "math")) {
 		if (!self_closing) math_begin(s, attrs, alen);
 		return;
 	}
@@ -829,33 +859,33 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 	if (is_heading(name)) {
 		flush(s);
 		s->heading = name[1] - '0';
-	} else if (!strcasecmp(name, "br")) {
+	} else if (!strcmp(name, "br")) {
 		note_path(s);
 		push_byte(s, '\n', 0, s->raw);
 		s->space_pending = false;
-	} else if (!strcasecmp(name, "hr")) {
+	} else if (!strcmp(name, "hr")) {
 		flush(s);
 		doc_add(s->d, B_HR, 0, "", 0)->cell = s->cell;
-	} else if (!strcasecmp(name, "pre")) {
+	} else if (!strcmp(name, "pre")) {
 		flush(s);
 		s->pre++;
-	} else if (!strcasecmp(name, "blockquote")) {
+	} else if (!strcmp(name, "blockquote")) {
 		flush(s);
 		s->quote++;
 	} else if (is_any(name, "ul", "ol", NULL)) {
 		flush(s);
 		if (s->list < 7) {
 			s->list++;
-			s->ol[s->list]     = !strcasecmp(name, "ol");
+			s->ol[s->list]     = !strcmp(name, "ol");
 			s->ol_num[s->list] = 0;
 		}
-	} else if (!strcasecmp(name, "li")) {
+	} else if (!strcmp(name, "li")) {
 		flush(s);
 		s->in_li = true;
 	} else if (is_any(name, "figcaption", "caption", NULL)) {
 		flush(s);
 		s->in_caption = true;
-	} else if (!strcasecmp(name, "img")) {
+	} else if (!strcmp(name, "img")) {
 		sbuf src, alt;
 		sb_init(&src);
 		sb_init(&alt);
@@ -880,10 +910,10 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 		sb_free(&src);
 		sb_free(&alt);
 	} else if (is_any(name, "td", "th", NULL)) {
-		cell_open(s, !strcasecmp(name, "th"), attrs, alen);
-	} else if (!strcasecmp(name, "table")) {
+		cell_open(s, !strcmp(name, "th"), attrs, alen);
+	} else if (!strcmp(name, "table")) {
 		table_open(s);
-	} else if (!strcasecmp(name, "tr")) {
+	} else if (!strcmp(name, "tr")) {
 		flush(s);
 		if (cur_table(s)) cur_table(s)->row++, cur_table(s)->col = 0;
 	} else if (is_any(name, "sup", "sub", NULL)) {
@@ -894,7 +924,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 		s->italic++;
 	} else if (is_any(name, "code", "kbd", "samp")) {
 		s->mono++;
-	} else if (!strcasecmp(name, "a")) {
+	} else if (!strcmp(name, "a")) {
 		s->link++;
 		s->link_id = add_link(s->d, attrs, alen);
 	} else if (is_tag(name, BLOCK_TAGS)) {
@@ -903,7 +933,7 @@ static void open_tag(hp* s, const char* name, const char* attrs, size_t alen, bo
 
 	if (!is_void && !self_closing) dom_open(s, name);
 
-	if (!strcasecmp(name, "li")) {
+	if (!strcmp(name, "li")) {
 		if (s->list && s->ol[s->list]) snprintf(s->marker, sizeof(s->marker), "%d. ", ++s->ol_num[s->list]);
 		else snprintf(s->marker, sizeof(s->marker), "\xE2\x80\xA2 ");
 	}
@@ -920,17 +950,17 @@ static void close_tag(hp* s, const char* name)
 	if (is_heading(name)) {
 		flush(s);
 		s->heading = 0;
-	} else if (!strcasecmp(name, "pre")) {
+	} else if (!strcmp(name, "pre")) {
 		flush(s);
 		if (s->pre) s->pre--;
-	} else if (!strcasecmp(name, "blockquote")) {
+	} else if (!strcmp(name, "blockquote")) {
 		flush(s);
 		if (s->quote) s->quote--;
 	} else if (is_any(name, "ul", "ol", NULL)) {
 		flush(s);
 		if (s->list) s->list--;
 		s->in_li = false;
-	} else if (!strcasecmp(name, "li")) {
+	} else if (!strcmp(name, "li")) {
 		flush(s);
 		s->in_li     = false;
 		s->marker[0] = '\0';
@@ -940,12 +970,12 @@ static void close_tag(hp* s, const char* name)
 	} else if (is_any(name, "td", "th", NULL)) {
 		flush(s);
 		memset(&s->cell, 0, sizeof(s->cell));
-	} else if (!strcasecmp(name, "table")) {
+	} else if (!strcmp(name, "table")) {
 		flush(s);
 		memset(&s->cell, 0, sizeof(s->cell));
 		if (s->tables) s->tables--;
 	} else if (is_any(name, "sup", "sub", NULL)) { /* 10² isn't 102; words stay as they are */
-		if (s->sup_at && s->sup_at < s->cur.len && !s->pre) raise_text(s, s->sup_at, !strcasecmp(name, "sup"));
+		if (s->sup_at && s->sup_at < s->cur.len && !s->pre) raise_text(s, s->sup_at, !strcmp(name, "sup"));
 		s->sup_at = 0;
 	} else if (is_any(name, "b", "strong", NULL)) {
 		if (s->bold) s->bold--;
@@ -953,7 +983,7 @@ static void close_tag(hp* s, const char* name)
 		if (s->italic) s->italic--;
 	} else if (is_any(name, "code", "kbd", "samp")) {
 		if (s->mono) s->mono--;
-	} else if (!strcasecmp(name, "a")) {
+	} else if (!strcmp(name, "a")) {
 		if (s->link) s->link--;
 	} else if (is_tag(name, BLOCK_TAGS)) {
 		flush(s);
@@ -990,7 +1020,7 @@ static void tokenize(const char* html, tag_cb on_tag, text_cb on_text, void* u)
 			char   name[16];
 			size_t nl = 0;
 			while (isalnum((unsigned char) n[nl]) || n[nl] == '-' || n[nl] == ':') {
-				if (nl < sizeof(name) - 1) name[nl] = n[nl];
+				if (nl < sizeof(name) - 1) name[nl] = (char) tolower((unsigned char) n[nl]);
 				nl++;
 			}
 			name[nl < sizeof(name) ? nl : sizeof(name) - 1] = '\0';
@@ -1005,7 +1035,7 @@ static void tokenize(const char* html, tag_cb on_tag, text_cb on_text, void* u)
 			size_t      alen  = (size_t) (e - attrs);
 			bool        sc    = alen && attrs[alen - 1] == '/';
 			on_tag(u, closing, name, attrs, alen, sc);
-			if (!closing && !sc && (!strcasecmp(name, "script") || !strcasecmp(name, "style"))) {
+			if (!closing && !sc && (!strcmp(name, "script") || !strcmp(name, "style"))) {
 				char end[24];
 				snprintf(end, sizeof(end), "</%s", name);
 				const char* c = e;
@@ -1050,6 +1080,13 @@ static void hp_text(void* u, const char* t, size_t n)
 	hp*         s = u;
 	const char* e = t + n;
 	while (t < e) {
+		size_t w = 0;
+		while (t + w < e && t[w] > ' ' && t[w] < 0x7F && t[w] != '&') w++;
+		if (w) {
+			text_word(s, t, w);
+			t += w;
+			continue;
+		}
 		size_t inv = invisible(t, e);
 		if (inv) {
 			s->raw++;
@@ -1096,7 +1133,7 @@ typedef struct {
 static void img_tag(void* u, bool closing, const char* name, const char* attrs, size_t alen, bool sc)
 {
 	(void) sc;
-	if (closing || strcasecmp(name, "img")) return;
+	if (closing || strcmp(name, "img")) return;
 	img_scan* s = u;
 	sbuf      src;
 	sb_init(&src);

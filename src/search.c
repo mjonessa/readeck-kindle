@@ -11,15 +11,20 @@ typedef struct {
 	size_t    n, cap;
 } folded;
 
+static void reserve(folded* f, size_t n)
+{
+	if (f->n + n + 1 <= f->cap) return;
+	if (!f->cap) f->cap = 1024;
+	while (f->n + n + 1 > f->cap) f->cap *= 2;
+	f->s  = realloc(f->s, f->cap);
+	f->at = realloc(f->at, f->cap * sizeof(uint32_t));
+	if (!f->s || !f->at) abort();
+}
+
 static void put(folded* f, const char* t, size_t from)
 {
 	for (; *t; t++) {
-		if (f->n + 2 > f->cap) {
-			f->cap = f->cap ? f->cap * 2 : 1024;
-			f->s   = realloc(f->s, f->cap);
-			f->at  = realloc(f->at, f->cap * sizeof(uint32_t));
-			if (!f->s || !f->at) abort();
-		}
+		reserve(f, 1);
 		f->at[f->n]  = (uint32_t) from;
 		f->s[f->n++] = *t;
 		f->s[f->n]   = '\0';
@@ -40,8 +45,15 @@ static void fold(folded* f, const char* t, size_t n)
 {
 	f->n = 0;
 	put(f, " ", 0); /* so that there's always something, and a word can be looked for from its start */
+	reserve(f, n);
 	for (size_t i = 0; i < n;) {
 		unsigned char c = (unsigned char) t[i];
+		if (c && c < 0x80) { /* nearly all of it */
+			reserve(f, 1);
+			f->at[f->n]  = (uint32_t) i++;
+			f->s[f->n++] = c >= 'A' && c <= 'Z' ? (char) (c + 32) : c == '\n' ? ' ' : (char) c;
+			continue;
+		}
 		size_t        l = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;
 		if (l > n - i) l = n - i;
 		uint32_t cp = l == 1 ? c : c & (0x7Fu >> l);
@@ -65,6 +77,7 @@ static void fold(folded* f, const char* t, size_t n)
 		put(f, out, i);
 		i += l;
 	}
+	f->s[f->n] = '\0';
 }
 
 static void fold_free(folded* f)

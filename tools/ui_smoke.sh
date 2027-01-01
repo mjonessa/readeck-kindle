@@ -6,7 +6,7 @@
 set -eu
 APP="$1"
 SHIM="$2"
-PORT=8765
+PORT=${PORT:-8765}
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SHOTS="$ROOT/build/shots"
 T="$(mktemp -d)"
@@ -44,23 +44,41 @@ EOF
 run "$S"
 [ "$(ls "$T/base/data/articles" | wc -l)" -ge 30 ] || fail "sync didn't download"
 
-echo "2. browse, sync settings, device"
+echo "2. browse, settings"
 NOSYNC=1
 cat >"$S" <<'EOF'
 tap 620 64
 shot 05_browse
 tap 100 64
 tap 1010 64
-shot 06_sync_settings
-tap 600 516
+shot 06_settings
+tap 600 240
+shot 06a_keep
+tap 900 256
 shot 06b_collections
 tap 600 532
 shot 06c_collection_set
-tap 1150 64
+tap 100 64
+tap 600 400
+shot 06d_syncing
+tap 100 64
+tap 600 580
+shot 06e_reading
+tap 1070 256
+shot 06f_font
+tap 1160 1240
+tap 100 64
+tap 600 780
+tap 800 471
 shot 07_device
 quit
 EOF
 RK_NO_SYNC=1 run "$S"
+ls "$T/base/data/articles/"*.html >/dev/null 2>&1 || fail "one tap on Clear all downloads was enough"
+# a tap refreshes only what it changed: the row of choices and the summary at the bottom
+printf 'tap 1010 64\ntap 600 240\ntap 1180 760\ntap 450 760\nquit\n' >"$S"
+RK_FB_LOG="$T/fb" RK_NO_SYNC=1 run "$S"
+awk '/wfm=1 /{n++; if ($4 > 200) big++} END{exit !(n >= 4 && !big)}' "$T/fb" || { cat "$T/fb"; fail "a tap in settings refreshed too much"; }
 grep -q '"rule_collection":"col1"' "$T/base/data/settings.json" || fail "collection pick not saved"
 sed 's/"rule_collection":"col1"/"rule_collection":""/' "$T/base/data/settings.json" >"$T/s.tmp" && mv "$T/s.tmp" "$T/base/data/settings.json"
 
@@ -106,9 +124,10 @@ curl -s "localhost:$PORT/_state" | grep -q '"start_selector": "section/p\[' || f
 echo "4. approval sign-in"
 cat >"$S" <<'EOF'
 tap 1010 64
-tap 1150 64
-tap 600 170
+tap 600 960
 shot 20_server
+tap 800 648
+shot 20b_server_form
 tap 296 370
 shot 21_code
 wait 2
@@ -126,7 +145,7 @@ grep -q oauth-token-1 "$T/base/data/token" || fail "approval sign-in didn't stor
 echo "5. phone setup page"
 # a phone that connects and then sends nothing must not freeze the app: it's dropped after 5 s
 # and the real requests behind it still get answered
-printf 'tap 1010 64\ntap 1150 64\ntap 600 170\n' >"$S"
+printf 'tap 1010 64\ntap 600 960\ntap 800 648\n' >"$S"
 for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do printf 'wait 1\ntick\n' >>"$S"; done
 printf 'quit\n' >>"$S"
 ( sleep 2; python3 -c 'import socket,time; s=socket.create_connection(("127.0.0.1",8080)); time.sleep(8)' ) &
@@ -235,6 +254,32 @@ RK_NO_SYNC=1 run "$S"
 grep -q '"font":"kindle"' "$T/base/data/settings.json" && grep -q '"kindle_font":"Bookerly"' "$T/base/data/settings.json" || { grep font "$T/base/data/settings.json"; fail "Kindle font not picked"; }
 grep -q "Kindle font\|couldn't load" "$T/err" && { cat "$T/err"; fail "Kindle font didn't load"; }
 mv "$T/config.keep" "$T/base/config.ini"
+
+echo "9. a page turn is saved once the screen is idle, without leaving the app"
+place() { python3 -c 'import json,sys; print(sum(i["pos"] for i in json.load(open(sys.argv[1]))["items"]))' "$T/base/data/library.json" 2>/dev/null || echo none; }
+BEFORE="$(place)"
+printf 'tap 600 340\nkey fwd\nkey fwd\nwait 2\nwait 30\n' >"$S"
+ASAN_OPTIONS=detect_leaks=0 RK_NO_SYNC=1 RK_FAKE_DEVICE=1 RK_SCRIPT="$S" RK_TMP="$T/tmp" LD_PRELOAD="$ASAN_LIB $SHIM" "$APP" "$T/base" 2>"$T/err" &
+APP_PID=$!
+SAVED=
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+	sleep 1
+	NOW="$(place)"
+	[ "$NOW" = none ] || [ "$NOW" = "$BEFORE" ] || { SAVED=1; break; }
+done
+kill -9 $APP_PID 2>/dev/null || true
+wait $APP_PID 2>/dev/null || true
+[ -n "$SAVED" ] || { cat "$T/err"; fail "the page turn wasn't saved"; }
+
+echo "10. words longer than a line: Chinese, and addresses with accents"
+python3 - "$T/base/data" <<'EOF'
+import glob, json, sys
+html = "<section><p>" + "可再生能源的发展，正在改变世界各国的电力市场。" * 60 + "</p><p>https://example.org/" + "é" * 500 + "</p><p>" + "W" * 900 + "</p></section>"
+for f in glob.glob(sys.argv[1] + "/articles/*.html"): open(f, "w").write(html)
+EOF
+printf 'tap 600 340\nshot 40_long_words\nkey fwd\nshot 41_long_words_2\nquit\n' >"$S"
+RK_NO_SYNC=1 run "$S"
+cmp -s "$SHOTS/40_long_words.pgm" "$SHOTS/41_long_words_2.pgm" && fail "the long words didn't fill a page"
 
 if python3 -c "import PIL" 2>/dev/null; then
 	python3 - "$SHOTS" <<'EOF'

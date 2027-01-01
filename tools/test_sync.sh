@@ -804,4 +804,23 @@ done
 for w in harbour run mots été a0400; do define "$w" >/dev/null || fail "broken dictionary files: $w"; done
 "$CLI" "$N" list >/dev/null
 
+echo "44. a highlights file only where there are highlights, also in libraries from before"
+post _annotate '{"bm110":{"id":"r44","start_selector":"section/p[1]","start_offset":0,"end_selector":"section/p[1]","end_offset":5,"color":"yellow","text":"First"}}'
+fresh "rule = newest
+rule_count = 15"
+runn | grep -q "rc=0 .*downloaded=1[0-9]" || fail "sync"
+[ "$(ls "$N"/data/hl/*.json | grep -c bm110)" = 1 ] || fail "the highlight didn't come"
+Q=
+for x in $("$CLI" "$N" list | cut -f1); do [ -e "$N/data/hl/$x.json" ] || Q=$x; done
+[ -n "$Q" ] || fail "every article has a highlights file: $(ls "$N/data/hl")"
+printf '[\n]\n' >"$N/data/hl/$Q.json"
+runn | grep -q "rc=0 pushed=0 .*pending=0" || fail "sync with an empty highlights file"
+[ ! -e "$N/data/hl/$Q.json" ] && [ -e "$N/data/hl/bm110.json" ] || fail "only the empty file should go: $(ls "$N/data/hl")"
+"$CLI" "$N" hl "$Q" "section/p[1]" 0 5 red >/dev/null
+runn | grep -q "rc=0 .*highlights=1" || fail "the highlight wasn't sent"
+"$CLI" "$N" hls "$Q" | grep -q red || fail "the highlight went missing here"
+"$CLI" "$N" hldel "$Q" "$("$CLI" "$N" hls "$Q" | awk '{print $1}')" >/dev/null
+runn | grep -q "rc=0 " || fail "removing it"
+[ -z "$(anns "$Q")" ] && [ ! -e "$N/data/hl/$Q.json" ] || fail "the last highlight removed: $(anns $Q) $(ls "$N/data/hl")"
+
 echo "all sync tests passed"

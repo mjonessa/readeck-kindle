@@ -49,6 +49,7 @@ void gfx_frame(int x, int y, int w, int h, int thick, uint8_t gray);
 void gfx_hatch(int x, int y, int w, int h, int kind); /* grey patterns for highlight colours */
 void gfx_clear(void);
 int  gfx_image(const char* path, int x, int y, int w, int h);
+void gfx_image_preload(const char* path, int w, int h); /* so that drawing it takes no time. Only when the screen is idle. */
 int  gfx_image_size(const char* path, int* w, int* h);  /* header parse: png/jpg/gif/bmp */
 
 typedef enum { RF_PARTIAL, RF_FULL, RF_FAST } refresh_kind;
